@@ -21,3 +21,5 @@ Sources: [Microsoft window affinity](https://learn.microsoft.com/en-us/windows/w
 4. Disable protection and confirm the window reappears. Repeat using the configured shortcut. Exit and relaunch, then verify protection starts off.
 5. On unsupported platforms or API failure, confirm a visible status message, try ordinary Minimize, and restore normally.
 6. Record failures or partial behavior per method. Use synthetic data for every step.
+
+Streamer mode also pauses new desktop alerts. Turning it off restores notification eligibility. An alert already delivered to the desktop notification service remains subject to that service's history and retention.

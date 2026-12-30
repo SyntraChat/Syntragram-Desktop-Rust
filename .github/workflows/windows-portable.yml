@@ -1,0 +1,57 @@
+name: Windows portable package
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust and fetch the locked dependency graph
+        run: |
+          rustup toolchain install 1.94.0 --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed.' }
+          rustup target add --toolchain 1.94.0 x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Windows target installation failed.' }
+          rustup run 1.94.0 cargo fetch --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Locked Cargo fetch failed.' }
+      - name: Test package helpers
+        run: python -B -m unittest discover -s packaging/windows -p test_package.py
+      - name: Build and smoke-test the portable ZIP
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sourceSha = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $sourceSha -ne $env:GITHUB_SHA) {
+              throw 'The checkout SHA does not match the workflow revision.'
+          }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vs) { throw 'Visual Studio x64 C++ Build Tools were not found.' }
+          & (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          if (-not $env:WindowsSdkDir) { throw 'The Developer Shell did not resolve a Windows SDK.' }
+          Get-Command link.exe, lib.exe, dumpbin.exe -CommandType Application -ErrorAction Stop | Out-Host
+          $output = Join-Path $env:RUNNER_TEMP 'syntragram-windows-portable'
+          .\packaging\windows\package.ps1 -OutputDirectory $output -SourceSha $sourceSha
+          $archives = @(Get-ChildItem -LiteralPath $output -Filter '*.zip' -File)
+          if ($archives.Count -ne 1) { throw 'Expected exactly one portable ZIP.' }
+          .\packaging\windows\smoke-portable.ps1 -ZipPath $archives[0].FullName -SourceSha $sourceSha |
+              Tee-Object -FilePath (Join-Path $output 'validation.txt')
+      - name: Retain verified portable ZIP and evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: syntragram-windows-portable-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/syntragram-windows-portable/*.zip
+            ${{ runner.temp }}/syntragram-windows-portable/*.zip.sha256
+            ${{ runner.temp }}/syntragram-windows-portable/validation.txt
+          if-no-files-found: error

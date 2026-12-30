@@ -1,0 +1,1118 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Theme, Label, Action, Field, Avatar } from "widgets.slint";
+
+export struct LiveChatRow { id: string, title: string, initials: string, summary: string, unread: int, marked-unread: bool, pinned: bool }
+export struct ForwardDestination { id: string, title: string }
+export struct AccountChatRow { id: string, title: string }
+export struct ForumTopicRow { id: int, title: string, closed: bool }
+export struct LiveListRow { key: int, title: string }
+export struct LiveReactionChoice { emoji: string, label: string, chosen: bool, hint: string }
+export struct LiveTextPart { text: string, monospace: bool }
+export struct LiveMessageRow { id: string, author: string, body: string, quote: string, meta: string, outgoing: bool, reactions: string, parts: [LiveTextPart] }
+
+export struct SearchRow { id: string, meta: string, body: string, outgoing: bool }
+
+export enum NotificationAction { mute, unmute, mute-default, hide-previews, preview-default }
+
+export global LiveUi {
+    in property <[LiveChatRow]> chats;
+    in property <[LiveMessageRow]> messages;
+    in property <string> chat;
+    in property <string> title;
+    in property <string> selected;
+    in property <string> selected-body;
+    in property <bool> reaction-available;
+    in property <bool> reaction-open;
+    in property <bool> reaction-busy;
+    in property <string> reaction-notice;
+    in property <[LiveReactionChoice]> reaction-choices;
+    in property <[string]> selected-links;
+    in property <bool> selected-spoiler;
+    in property <bool> can-copy;
+    in property <bool> formatted-edit;
+    in property <string> code-font: "DejaVu Sans Mono";
+    in-out property <string> revealed-id;
+    in-out property <[LiveTextPart]> revealed-parts;
+    in property <string> notice;
+    in property <int> list-key;
+    in property <string> list-title: "Inbox";
+    in property <[LiveListRow]> lists;
+    in property <bool> can-manage-list;
+    in property <bool> chat-limit-reached;
+    in-out property <string> catalog-input;
+    in property <bool> catalog-pending;
+    in property <bool> account-search-open;
+    in property <bool> account-search-busy;
+    in property <string> account-search-token;
+    in property <[AccountChatRow]> account-search-rows;
+    in property <string> account-search-status;
+    in property <bool> contacts-open;
+    in property <bool> contacts-busy;
+    in property <string> contacts-token;
+    in property <[AccountChatRow]> contacts-rows;
+    in property <string> contacts-status;
+    in-out property <string> contact-query;
+    in-out property <bool> contact-query-dirty;
+    in property <string> catalog-summary;
+    in property <bool> catalog-previous;
+    in property <bool> catalog-next;
+    in property <int> catalog-offset;
+    in property <bool> pinned;
+    in property <string> pin-message-summary;
+    in property <string> pin-message-target;
+    in property <bool> pin-read-failed;
+    in property <bool> pin-change-allowed;
+    in property <bool> pin-selected;
+    in property <bool> pin-changing;
+    in property <string> pin-status;
+    in-out property <string> pin-confirm-id;
+    in-out property <bool> pin-confirm-value;
+    in property <bool> find-pin;
+    in-out property <bool> chat-options-open;
+    in property <bool> controls-busy;
+    in property <bool> marked-unread;
+    in property <bool> has-notification-settings;
+    in property <string> mute-summary;
+    in property <string> preview-summary;
+    in property <bool> list-busy;
+    in property <bool> list-more;
+    in property <bool> forum-open;
+    in property <int> forum-topic;
+    in property <[ForumTopicRow]> forum-rows;
+    in property <bool> forum-busy;
+    in property <bool> forum-more;
+    in property <bool> history-busy;
+    in property <bool> history-more;
+    in-out property <bool> writing;
+    in property <bool> recovery-pending;
+    in property <bool> recovery-here;
+    in property <bool> recovery-media;
+    in property <bool> recovery-forward;
+    in property <string> recovery-title;
+    in-out property <bool> recovery-confirm;
+    in property <bool> can-send;
+    in property <bool> can-reply;
+    in property <bool> can-edit;
+    in property <bool> can-delete;
+    in property <bool> can-revoke;
+    in property <bool> can-attach;
+    in property <bool> can-send-photo;
+    in property <bool> can-send-video;
+    in property <bool> send-video-preview;
+    in property <string> send-document-name;
+    in property <string> send-video-details;
+    in property <string> send-photo-token;
+    in property <image> send-photo-pixels;
+    in-out property <string> send-photo-caption;
+    in property <string> selected-file;
+    in property <string> selected-file-id;
+    in property <string> save-file-label;
+    in property <bool> selected-photo;
+    in property <string> photo-caption;
+    in property <bool> photo-caption-above;
+    in property <bool> can-preview;
+    in property <bool> audio-saved;
+    in property <bool> audio-allowed;
+    in property <bool> audio-playing;
+    in property <bool> audio-paused;
+    in property <bool> audio-started;
+    in property <string> audio-notice;
+    in property <string> audio-elapsed;
+    in property <bool> image-open;
+    in property <bool> image-ready;
+    in property <string> image-status;
+    in property <image> saved-pixels;
+    in property <string> transfer-status;
+    in property <bool> transfer-busy;
+    in property <bool> transfer-cancelable;
+    in property <int> transfer-percent;
+    in-out property <int> file-mode;
+    in-out property <string> file-path;
+    in property <bool> focused;
+    in property <int> read-probe;
+    in-out property <string> draft;
+    in-out property <string> original-draft;
+    in-out property <string> reply;
+    in-out property <string> edit;
+    in-out property <int> confirm-delete;
+
+    in property <bool> finding;
+    in property <bool> find-busy;
+    in property <bool> find-more;
+    in property <int> find-scanned;
+    in property <string> find-query;
+    in property <string> find-notice;
+    in property <[SearchRow]> matches;
+    in property <[SearchRow]> find-context;
+    in property <string> find-target;
+    in property <int> context-index;
+    in-out property <string> find-draft;
+
+    callback find-open(bool);
+    callback find-submit(string);
+    callback find-older;
+    callback find-hit(string);
+    callback find-back;
+
+    callback open(string);
+    callback toggle-spoiler;
+    callback search(string);
+    callback search-account;
+    callback close-account-search;
+    callback open-account-chat(string);
+    callback show-contacts(bool);
+    callback find-contacts;
+    callback open-contact(string);
+    callback catalog-page(bool);
+    callback select-list(int);
+    callback load-chats;
+    callback forum-topics;
+    callback forum-select(int);
+    callback older;
+    in property <bool> can-forward;
+    in property <bool> forward-open;
+    in property <bool> forward-busy;
+    in property <string> forward-status;
+    in-out property <string> forward-query;
+    in property <string> forward-target;
+    in property <string> forward-target-title;
+    in property <int> forward-matches;
+    in property <[ForwardDestination]> forward-destinations;
+    callback open-forward;
+    callback filter-forward(string);
+    callback choose-forward(string);
+    callback confirm-forward;
+    callback close-forward;
+    callback target(string);
+    callback show-reactions(bool);
+    callback check-reactions;
+    callback change-reaction(string, bool);
+    callback draft-changed(string);
+    callback open-recovery;
+    callback resolve-recovery(bool);
+    callback write;
+    callback delete(bool);
+    callback pin;
+    callback refresh-pin;
+    callback open-pin;
+    callback change-message-pin(string, bool);
+    callback mark-unread(bool);
+    callback notification(NotificationAction);
+    callback move-chat;
+    callback visible-message(string);
+    callback attach(string);
+    callback prepare-photo(string);
+    callback prepare-video(string);
+    callback confirm-photo();
+    callback download(string);
+    callback audio-action(bool);
+    callback stop-audio;
+    callback view-image;
+    callback close-image;
+    callback cancel-transfer;
+}
+
+component LiveBubble inherits Rectangle {
+    in property <LiveMessageRow> message;
+    in property <bool> compact;
+    in property <bool> selected;
+    in property <bool> in-view;
+    property <[LiveTextPart]> body-parts: root.message.id == LiveUi.revealed-id
+        ? LiveUi.revealed-parts : root.message.parts;
+    callback choose;
+    callback viewed;
+    height: stack.preferred-height + (compact ? 8px : 14px);
+    changed in-view => { if self.in-view { self.viewed(); } }
+    in property <int> read-probe;
+    changed read-probe => { if self.in-view { self.viewed(); } }
+
+    stack := VerticalLayout {
+        width: min(parent.width - 30px, 670px);
+        x: (parent.width - self.width) / 2;
+        height: self.preferred-height;
+        spacing: 4px;
+        HorizontalLayout {
+            alignment: root.message.outgoing ? end : start;
+            spacing: 8px;
+            Label { text: root.message.author; font-size: 11px * Theme.text-scale; font-weight: 700; }
+            Label { text: root.message.meta; font-size: 10px * Theme.text-scale; color: Theme.muted; }
+        }
+        HorizontalLayout {
+            alignment: root.message.outgoing ? end : start;
+            Rectangle {
+                horizontal-stretch: 0;
+                width: min(max(root.message.reactions == "" ? 120px : 200px, max(body.preferred-width, quote.preferred-width) + 24px), stack.width);
+                preferred-width: self.width;
+                min-height: inner.preferred-height + 18px;
+                border-width: 1px;
+                border-color: root.selected || keys.has-focus ? Theme.accent : Theme.line;
+                border-radius: 10px;
+                background: root.message.outgoing || root.selected ? Theme.selected : Theme.surface;
+                accessible-role: button;
+                accessible-label: root.message.author + " " + root.message.body + " " + root.message.reactions;
+                accessible-action-default => { root.choose(); }
+                forward-focus: keys;
+                inner := VerticalLayout {
+                    x: 12px; y: 8px;
+                    width: parent.width - 24px;
+                    height: self.preferred-height;
+                    spacing: 5px;
+                    quote := Label {
+                        text: root.message.quote == "" ? "" : "↳ " + root.message.quote;
+                        color: Theme.muted; font-size: 11px * Theme.text-scale; overflow: elide;
+                        height: root.message.quote == "" ? 0px : 15px;
+                    }
+                    body := VerticalLayout {
+                        spacing: 3px;
+                        if root.body-parts.length == 0 : Label { text: root.message.body; wrap: word-wrap; }
+                        for part in root.body-parts : Label {
+                            text: part.text;
+                            font-family: part.monospace ? LiveUi.code-font : "";
+                            color: part.monospace ? Theme.accent : Theme.ink;
+                            wrap: word-wrap;
+                        }
+                    }
+                    if root.message.reactions != "" : Label {
+                        text: root.message.reactions;
+                        color: Theme.accent; font-size: 11px * Theme.text-scale; wrap: word-wrap;
+                    }
+                }
+                TouchArea { mouse-cursor: pointer; clicked => { keys.focus(); root.choose(); } }
+                keys := FocusScope {
+                    width: 0px;
+                    key-pressed(e) => {
+                        if e.text == Key.Space || e.text == Key.Return {
+                            root.choose(); return accept;
+                        }
+                        return reject;
+                    }
+                }
+            }
+        }
+    }
+}
+
+component ConversationSearch inherits Rectangle {
+    property <length> context-row-height: 91px * max(1, Theme.text-scale);
+    background: Theme.canvas;
+    public function focus-query() { if LiveUi.find-pin { back-to-chat.activate(); } else { query.activate(); } }
+    public function jump-to-match() {
+        context.content-y = clamp(context.visible-height * 0.35 - LiveUi.context-index * root.context-row-height,
+            min(0px, context.visible-height - context.content-height), 0px);
+    }
+
+    VerticalLayout {
+        padding: 10px; spacing: 7px;
+        HorizontalLayout {
+            height: 38px; spacing: 5px;
+            if LiveUi.find-pin : Label { text: "Pinned message context"; horizontal-stretch: 1; font-weight: 700; }
+            query := Field {
+                visible: !LiveUi.find-pin;
+                enabled: !LiveUi.find-pin;
+                value <=> LiveUi.find-draft;
+                placeholder: "Search messages in this chat";
+                horizontal-stretch: 1;
+                submitted(text) => { if !LiveUi.find-busy { LiveUi.find-submit(text); } }
+            }
+            if !LiveUi.find-pin : Action { label: "Search"; enabled: !LiveUi.find-busy; strong: true;
+                clicked => { LiveUi.find-submit(query.value); } }
+            back-to-chat := Action { label: "Back to chat"; clicked => { LiveUi.find-open(false); } }
+        }
+        HorizontalLayout {
+            height: 34px; spacing: 6px;
+            if LiveUi.find-target != "" && !LiveUi.find-pin : Action { label: "Back to results"; clicked => { LiveUi.find-back(); } }
+            if LiveUi.find-target == "" && LiveUi.find-more : Action {
+                label: "Search older"; enabled: !LiveUi.find-busy; clicked => { LiveUi.find-older(); }
+            }
+            Label {
+                horizontal-stretch: 1; overflow: elide; color: Theme.muted;
+                text: LiveUi.find-busy ? "Loading messages…" :
+                    LiveUi.find-target != "" ? "Surrounding messages" :
+                    LiveUi.find-query == "" ? "Search text and document previews" :
+                    "\{LiveUi.matches.length} matches · \{LiveUi.find-scanned} messages searched";
+            }
+        }
+        if LiveUi.find-notice != "" : Label {
+            height: 34px; text: LiveUi.find-notice; wrap: word-wrap; font-size: 11px * Theme.text-scale; color: Theme.muted;
+        }
+        Rectangle {
+            vertical-stretch: 1; min-height: 50px;
+            ListView {
+                visible: LiveUi.find-target == ""; width: 100%; height: 100%;
+                horizontal-scrollbar-policy: always-off;
+                for hit in LiveUi.matches : Rectangle {
+                    width: parent.width; height: 63px * max(1, Theme.text-scale);
+                    Action {
+                        y: 2px; height: parent.height - 4px; width: parent.width; label: "";
+                        accessible-label: "Open result in context: " + hit.body;
+                        enabled: !LiveUi.find-busy;
+                        clicked => { LiveUi.find-hit(hit.id); }
+                    }
+                    VerticalLayout {
+                        padding: 9px; spacing: 3px; alignment: start;
+                        Label { text: hit.meta; font-size: 10px * Theme.text-scale; color: Theme.muted; }
+                        Label { text: hit.body; font-size: 13px * Theme.text-scale; wrap: word-wrap; overflow: elide; height: 28px * max(1, Theme.text-scale); }
+                    }
+                }
+            }
+            context := ListView {
+                visible: LiveUi.find-target != ""; width: 100%; height: 100%;
+                horizontal-scrollbar-policy: always-off;
+                for row in LiveUi.find-context : Rectangle {
+                    width: parent.width; height: root.context-row-height;
+                    property <bool> in-view: LiveUi.finding && LiveUi.find-target != "" && LiveUi.focused && !row.outgoing
+                        && self.y + 22px > -context.content-y && self.y + 22px < context.visible-height - context.content-y;
+                    property <int> read-probe: LiveUi.read-probe;
+                    changed in-view => { if self.in-view { LiveUi.visible-message(row.id); } }
+                    changed read-probe => { if self.in-view { LiveUi.visible-message(row.id); } }
+                    Rectangle {
+                        x: 3px; y: 3px; width: parent.width - 6px; height: parent.height - 6px;
+                        border-width: 1px; border-radius: 8px;
+                        border-color: row.id == LiveUi.find-target ? Theme.accent : Theme.line;
+                        background: row.id == LiveUi.find-target ? Theme.selected : Theme.surface;
+                        VerticalLayout {
+                            padding: 9px; spacing: 3px;
+                            Label { text: (row.id == LiveUi.find-target ? (LiveUi.find-pin ? "Pinned · " : "Match · ") : "") + row.meta; color: Theme.muted; font-size: 11px * Theme.text-scale; }
+                            Label { text: row.body; font-size: 13px * Theme.text-scale; wrap: word-wrap; overflow: elide; height: 49px * max(1, Theme.text-scale); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component LivePanel inherits Rectangle {
+    in property <bool> shown;
+    in property <bool> compact;
+    public function focus-search() { search.activate(); }
+    public function focus-find() { conversation-search.focus-query(); }
+    public function focus-compose() { composer.activate(); }
+    public function jump-find-context() { conversation-search.jump-to-match(); }
+    function copy-visible(text: string) {
+        if LiveUi.can-copy && !LiveUi.finding && text != "" {
+            clipboard.text = text;
+            clipboard.select-all();
+            clipboard.copy();
+            clipboard.text = "";
+        }
+    }
+    clipboard := TextInput { visible: false; width: 0px; height: 0px; }
+
+    public function begin-reply() -> bool {
+        if !LiveUi.finding && !LiveUi.forward-open && !LiveUi.writing && LiveUi.can-send && LiveUi.can-reply && LiveUi.selected != ""
+            && LiveUi.edit == "" && LiveUi.confirm-delete == 0 {
+            LiveUi.reply = LiveUi.selected;
+            composer.activate();
+            return true;
+        }
+        return false;
+    }
+    public function begin-edit() -> bool {
+        if !LiveUi.finding && !LiveUi.forward-open && !LiveUi.writing && LiveUi.can-send && LiveUi.can-edit && LiveUi.selected != ""
+            && LiveUi.edit == "" && LiveUi.reply == "" && LiveUi.confirm-delete == 0 {
+            LiveUi.original-draft = LiveUi.draft;
+            LiveUi.edit = LiveUi.selected;
+            LiveUi.draft = LiveUi.selected-body;
+            composer.activate();
+            return true;
+        }
+        return false;
+    }
+    public function bottom-gap() -> float {
+        return max(0px, history.content-height - history.visible-height + history.content-y) / 1px;
+    }
+    property <bool> lists-open;
+    property <int> shown-list: LiveUi.list-key;
+    changed shown-list => { chat-list.content-y = 0px; }
+    property <int> shown-offset: LiveUi.catalog-offset;
+    changed shown-offset => { chat-list.content-y = 0px; }
+    property <bool> filtering-chats: LiveUi.catalog-pending;
+    property <bool> showing-account-results: !LiveUi.contacts-open && LiveUi.account-search-open && !root.filtering-chats;
+    changed filtering-chats => { if self.filtering-chats { chat-list.content-y = 0px; } }
+    changed shown => {
+        if !self.shown {
+            self.lists-open = false;
+            LiveUi.revealed-id = "";
+            LiveUi.revealed-parts = [];
+        }
+    }
+    property <bool> searching-messages: LiveUi.finding;
+    changed searching-messages => {
+        if self.searching-messages {
+            LiveUi.revealed-id = "";
+            LiveUi.revealed-parts = [];
+        }
+    }
+    public function scroll-from-bottom(gap: float) {
+        history.content-y = clamp(history.visible-height - history.content-height + gap * 1px,
+            min(0px, history.visible-height - history.content-height), 0px);
+    }
+
+    HorizontalLayout {
+        Rectangle {
+            width: 226px;
+            background: Theme.panel;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 4px;
+                    Label {
+                        text: LiveUi.contacts-open ? "Contacts" : "Telegram chats";
+                        horizontal-stretch: 1;
+                        font-weight: 700; font-size: 15px * Theme.text-scale; overflow: elide;
+                    }
+                    Action {
+                        label: LiveUi.contacts-open ? "Back" : "New chat";
+                        clicked => {
+                            root.lists-open = false;
+                            LiveUi.show-contacts(!LiveUi.contacts-open);
+                        }
+                    }
+                }
+                if LiveUi.contacts-open : VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: 7px;
+                    Field {
+                        height: 37px;
+                        placeholder: "Contact name or username";
+                        value <=> LiveUi.contact-query;
+                        enabled: !LiveUi.contacts-busy;
+                        changed-text(_) => { LiveUi.contact-query-dirty = true; }
+                        submitted(_) => { LiveUi.find-contacts(); }
+                    }
+                    Action {
+                        label: LiveUi.contact-query == "" ? "Show contacts" : "Find contacts";
+                        enabled: !LiveUi.contacts-busy;
+                        clicked => { LiveUi.find-contacts(); }
+                    }
+                    Label {
+                        text: LiveUi.contact-query-dirty && !LiveUi.contacts-busy
+                            ? "Search your Telegram contacts." : LiveUi.contacts-status;
+                        color: Theme.muted; wrap: word-wrap;
+                    }
+                    if !LiveUi.contact-query-dirty : ScrollView {
+                        vertical-stretch: 1;
+                        horizontal-scrollbar-policy: always-off;
+                        VerticalLayout {
+                            width: parent.width;
+                            alignment: start;
+                            spacing: 4px;
+                            for row in LiveUi.contacts-rows : Action {
+                                height: 38px;
+                                label: row.title;
+                                accessible-label: "Open conversation with " + row.title;
+                                enabled: !LiveUi.contacts-busy;
+                                clicked => { LiveUi.open-contact(row.id); }
+                            }
+                        }
+                    }
+                }
+                search := Field {
+                    visible: !LiveUi.contacts-open;
+                    height: 37px; placeholder: "Find loaded chats";
+                    value <=> LiveUi.catalog-input;
+                    changed-text(text) => { LiveUi.search(text); }
+                }
+                if !LiveUi.contacts-open && LiveUi.catalog-input != "" : Action {
+                    label: "Search Telegram";
+                    enabled: !root.filtering-chats && !LiveUi.account-search-busy;
+                    clicked => { LiveUi.search-account(); }
+                }
+                if root.showing-account-results : VerticalLayout {
+                    spacing: 6px;
+                    Label { text: "Telegram account results"; font-weight: 700; overflow: elide; }
+                    Label { text: LiveUi.account-search-status; color: Theme.muted; wrap: word-wrap; }
+                    Action {
+                        label: LiveUi.account-search-busy ? "Cancel search" : "Back to loaded chats";
+                        clicked => { LiveUi.close-account-search(); }
+                    }
+                    ListView {
+                        vertical-stretch: 1;
+                        horizontal-scrollbar-policy: always-off;
+                        for row in LiveUi.account-search-rows : Action {
+                            width: parent.width;
+                            height: 38px;
+                            label: row.title;
+                            enabled: !LiveUi.account-search-busy;
+                            clicked => { LiveUi.open-account-chat(row.id); }
+                        }
+                    }
+                }
+                folder-picker := Action {
+                    visible: !LiveUi.contacts-open && !root.showing-account-results;
+                    accessible-label: "Chat lists: " + LiveUi.list-title;
+                    label: LiveUi.list-title + (self.selected ? "  ▴" : "  ▾");
+                    selected: root.lists-open;
+                    clicked => { root.lists-open = !root.lists-open; }
+                }
+                if !LiveUi.contacts-open && root.lists-open && !root.showing-account-results : ListView {
+                    height: min(LiveUi.lists.length * 35px, 140px);
+                    horizontal-scrollbar-policy: always-off;
+                    for entry in LiveUi.lists : Action {
+                        width: parent.width;
+                        height: 35px;
+                        label: entry.title;
+                        selected: entry.key == LiveUi.list-key;
+                        clicked => {
+                            LiveUi.select-list(entry.key);
+                            root.lists-open = false;
+                            folder-picker.activate();
+                        }
+                    }
+                }
+                if !LiveUi.contacts-open && !root.showing-account-results && (root.filtering-chats || LiveUi.chats.length == 0) : Label {
+                    height: 34px;
+                    text: root.filtering-chats ? "Searching loaded chats…" :
+                        LiveUi.list-busy ? "Loading chats…" : "No matching loaded chats";
+                    color: Theme.muted;
+                }
+                chat-list := ListView {
+                    visible: !LiveUi.contacts-open && !root.filtering-chats && !root.showing-account-results;
+                    horizontal-scrollbar-policy: always-off;
+                    for chat in LiveUi.chats : Rectangle {
+                        width: parent.width;
+                        height: (root.compact ? 58px : 68px) * max(1, Theme.text-scale);
+                        Action {
+                            y: 2px; height: parent.height - 4px; width: parent.width; label: "";
+                            accessible-label: chat.title + (chat.marked-unread ? " · marked unread" : "");
+                            selected: chat.id == LiveUi.chat;
+                            clicked => { LiveUi.open(chat.id); }
+                        }
+                        HorizontalLayout {
+                            padding: 8px; spacing: 7px;
+                            Avatar { width: 28px; height: 28px; initials: chat.initials; }
+                            VerticalLayout {
+                                alignment: center; spacing: 5px; horizontal-stretch: 1;
+                                Label { text: chat.title; font-weight: 700; overflow: elide; }
+                                Label { text: (chat.pinned ? "Pinned · " : "") + chat.summary; color: Theme.muted; font-size: 11px * Theme.text-scale; overflow: elide; }
+                            }
+                            if chat.unread > 0 || chat.marked-unread : Label {
+                                text: chat.unread > 0 ? "\{chat.unread}" : "●";
+                                color: Theme.accent; font-size: 11px * Theme.text-scale;
+                            }
+                        }
+                    }
+                }
+                if !LiveUi.contacts-open && !root.filtering-chats && !root.showing-account-results : Label { text: LiveUi.catalog-summary; color: Theme.muted; }
+                if !LiveUi.contacts-open && !root.filtering-chats && !root.showing-account-results && (LiveUi.catalog-previous || LiveUi.catalog-next) : HorizontalLayout {
+                    spacing: 6px;
+                    Action { label: "Previous"; enabled: LiveUi.catalog-previous; clicked => { LiveUi.catalog-page(false); } }
+                    Action { label: "Next"; enabled: LiveUi.catalog-next; clicked => { LiveUi.catalog-page(true); } }
+                }
+                if !LiveUi.contacts-open && LiveUi.chat-limit-reached && !root.showing-account-results : Label {
+                    text: "4,096-chat session limit reached";
+                    color: Theme.muted;
+                }
+                if !LiveUi.contacts-open && LiveUi.list-more && !root.showing-account-results : Action {
+                    height: 34px;
+                    label: LiveUi.list-busy ? "Loading chats…" : "Load more chats";
+                    enabled: !LiveUi.list-busy;
+                    clicked => { LiveUi.load-chats(); }
+                }
+            }
+        }
+        Rectangle { width: 1px; background: Theme.line; }
+        VerticalLayout {
+            if LiveUi.chat == "" : Label {
+                text: "Select a Telegram conversation";
+                horizontal-alignment: center;
+                vertical-stretch: 1;
+                color: Theme.muted;
+            }
+            if LiveUi.chat != "" : Rectangle {
+                height: 78px; background: Theme.panel;
+                VerticalLayout {
+                    padding: 10px; spacing: 5px;
+                    Label { text: LiveUi.title; height: 20px * max(1, Theme.text-scale); font-size: 16px * Theme.text-scale; font-weight: 700; overflow: elide; }
+                    HorizontalLayout {
+                        alignment: start; spacing: 5px;
+                        if LiveUi.can-manage-list : Action { label: LiveUi.pinned ? "Unpin chat" : "Pin chat"; clicked => { LiveUi.pin(); } }
+                        if LiveUi.can-manage-list : Action { label: LiveUi.list-key == -1 ? "Unarchive" : "Archive"; clicked => { LiveUi.move-chat(); } }
+                        if LiveUi.forum-open && LiveUi.forum-topic != 0 : Action { label: "Topics"; clicked => { LiveUi.forum-topics(); } }
+                        if !LiveUi.forum-open || LiveUi.forum-topic != 0 : Action { label: "Latest"; enabled: !LiveUi.finding; clicked => { root.scroll-from-bottom(0); } }
+                        if !LiveUi.forum-open : Action {
+                            label: "Find"; selected: LiveUi.finding;
+                            clicked => { if LiveUi.finding { root.focus-find(); } else { LiveUi.find-open(true); } }
+                        }
+                        if !LiveUi.forum-open : Action {
+                            label: "Chat options"; selected: LiveUi.chat-options-open;
+                            clicked => { LiveUi.chat-options-open = !LiveUi.chat-options-open; }
+                        }
+                    }
+                }
+            }
+            if LiveUi.pin-message-summary != "" || LiveUi.pin-read-failed : HorizontalLayout {
+                padding: 5px; spacing: 6px;
+                Label {
+                    text: LiveUi.pin-read-failed ? "Could not refresh the pinned message" : "Pinned · " + LiveUi.pin-message-summary;
+                    horizontal-stretch: 1; overflow: elide; color: Theme.muted;
+                }
+                if LiveUi.pin-read-failed : Action { label: "Retry"; clicked => { LiveUi.refresh-pin(); } }
+                if LiveUi.pin-message-target != "" && !LiveUi.pin-read-failed : Action {
+                    label: "Open pinned message"; enabled: !LiveUi.finding && !LiveUi.forward-open
+                        && !LiveUi.image-open && LiveUi.send-photo-token == "";
+                    clicked => { LiveUi.open-pin(); }
+                }
+            }
+            if !LiveUi.forum-open && LiveUi.chat != "" && LiveUi.chat-options-open : Rectangle {
+                height: 158px + 31px * max(0, Theme.text-scale - 1); background: Theme.panel;
+                VerticalLayout {
+                    padding: 8px; spacing: 4px;
+                    HorizontalLayout {
+                        alignment: start; spacing: 8px;
+                        Action {
+                            label: LiveUi.marked-unread ? "Clear unread marker" : "Mark unread";
+                            enabled: !LiveUi.controls-busy;
+                            clicked => { LiveUi.mark-unread(!LiveUi.marked-unread); }
+                        }
+                    }
+                    Label { text: LiveUi.mute-summary; color: Theme.muted; font-size: 11px * Theme.text-scale; overflow: elide; }
+                    HorizontalLayout {
+                        alignment: start; spacing: 5px;
+                        Action { label: "Mute 8 hours"; enabled: LiveUi.has-notification-settings && !LiveUi.controls-busy;
+                            clicked => { LiveUi.notification(NotificationAction.mute); } }
+                        Action { label: "Unmute"; enabled: LiveUi.has-notification-settings && !LiveUi.controls-busy;
+                            clicked => { LiveUi.notification(NotificationAction.unmute); } }
+                        Action { label: "Default mute"; enabled: LiveUi.has-notification-settings && !LiveUi.controls-busy;
+                            clicked => { LiveUi.notification(NotificationAction.mute-default); } }
+                    }
+                    Label { text: LiveUi.preview-summary; color: Theme.muted; font-size: 11px * Theme.text-scale; overflow: elide; }
+                    HorizontalLayout {
+                        alignment: start; spacing: 5px;
+                        Action { label: "Hide previews"; enabled: LiveUi.has-notification-settings && !LiveUi.controls-busy;
+                            clicked => { LiveUi.notification(NotificationAction.hide-previews); } }
+                        Action { label: "Default previews"; enabled: LiveUi.has-notification-settings && !LiveUi.controls-busy;
+                            clicked => { LiveUi.notification(NotificationAction.preview-default); } }
+                    }
+                }
+            }
+            if LiveUi.chat != "" && (!LiveUi.forum-open || LiveUi.forum-topic != 0) && (LiveUi.history-more || LiveUi.history-busy) : Action {
+                height: 33px;
+                label: LiveUi.history-busy ? "Loading messages…" : LiveUi.messages.length == 0 ? "Retry history" : "Load earlier messages";
+                enabled: !LiveUi.history-busy && !LiveUi.finding;
+                clicked => { LiveUi.older(); }
+            }
+            Rectangle {
+                vertical-stretch: 1; min-height: 50px;
+                if LiveUi.forum-open && LiveUi.forum-topic == 0 : ScrollView {
+                    width: 100%; height: 100%; horizontal-scrollbar-policy: always-off;
+                    VerticalLayout {
+                        width: parent.width;
+                        alignment: start;
+                        padding: 12px;
+                        spacing: 6px;
+                        Label {
+                            text: LiveUi.forum-busy ? "Loading forum topics…" :
+                                LiveUi.forum-rows.length == 0 ? "No topics loaded" : "Forum topics";
+                            font-weight: 700;
+                        }
+                        for row in LiveUi.forum-rows : Action {
+                            height: 38px;
+                            label: row.title + (row.closed ? " · Closed" : "");
+                            enabled: !LiveUi.forum-busy;
+                            clicked => { LiveUi.forum-select(row.id); }
+                        }
+                        if LiveUi.forum-more && !LiveUi.forum-busy : Action {
+                            label: LiveUi.forum-rows.length == 0 ? "Load topics" : "Load more topics";
+                            clicked => { LiveUi.forum-topics(); }
+                        }
+                    }
+                }
+                if LiveUi.forum-topic != 0 && !LiveUi.history-busy && LiveUi.messages.length == 0 : Label {
+                    text: "No messages loaded in this topic"; color: Theme.muted;
+                    y: 12px; width: 100%; horizontal-alignment: center;
+                }
+                history := ListView {
+                    visible: LiveUi.chat != "" && (!LiveUi.forum-open || LiveUi.forum-topic != 0) && !LiveUi.finding && !LiveUi.image-open && !LiveUi.forward-open;
+                    width: 100%; height: 100%;
+                    horizontal-scrollbar-policy: always-off;
+                    for message in LiveUi.messages : LiveBubble {
+                        width: parent.width; message: message; compact: root.compact;
+                        selected: message.id == LiveUi.selected;
+                        read-probe: LiveUi.read-probe;
+                        in-view: root.shown && (!LiveUi.forum-open || LiveUi.forum-topic != 0) && !LiveUi.finding && !LiveUi.image-open && !LiveUi.forward-open && LiveUi.focused && !LiveUi.history-busy && self.height > 0px
+                            && self.y + min(self.height, 28px) > -history.content-y
+                            && self.y + 12px < history.visible-height - history.content-y;
+                        choose => { LiveUi.target(message.id); }
+                        viewed => { if !message.outgoing { LiveUi.visible-message(message.id); } }
+                    }
+                }
+                conversation-search := ConversationSearch {
+                    visible: LiveUi.finding; width: 100%; height: 100%;
+                }
+                if LiveUi.forward-open && !LiveUi.finding : Rectangle {
+                    width: 100%; height: 100%;
+                    background: Theme.canvas;
+                    VerticalLayout {
+                        padding: 12px; spacing: 6px;
+                        Label { text: "Forward selected message from " + LiveUi.title; font-weight: 700; overflow: elide; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Field {
+                                placeholder: "Find loaded destinations"; value <=> LiveUi.forward-query;
+                                submitted(query) => { LiveUi.filter-forward(query); }
+                            }
+                            Action { label: "Filter"; clicked => { LiveUi.filter-forward(LiveUi.forward-query); } }
+                        }
+                        Label {
+                            text: LiveUi.forward-matches == 0 ? "No eligible loaded destinations"
+                                : LiveUi.forward-matches > 12 ? "Showing 12 destinations · Filter for more" : "Choose one destination";
+                            color: Theme.muted;
+                        }
+                        ListView {
+                            vertical-stretch: 1; min-height: 35px;
+                            horizontal-scrollbar-policy: always-off;
+                            for chat in LiveUi.forward-destinations : Action {
+                                width: parent.width; height: 35px;
+                                label: chat.title + " · " + chat.id;
+                                selected: LiveUi.forward-target == chat.id;
+                                clicked => { LiveUi.choose-forward(chat.id); }
+                            }
+                        }
+                        if LiveUi.forward-target != "" : Label {
+                            text: "To: " + LiveUi.forward-target-title + " · " + LiveUi.forward-target;
+                            font-weight: 700; overflow: elide;
+                        }
+                        HorizontalLayout {
+                            alignment: start; spacing: 6px;
+                            Action { label: "Confirm forward"; strong: true; enabled: LiveUi.forward-target != "";
+                                clicked => { LiveUi.confirm-forward(); } }
+                            Action { label: "Cancel"; clicked => { LiveUi.close-forward(); } }
+                        }
+                    }
+                }
+                if LiveUi.image-open && !LiveUi.finding : Rectangle {
+                    width: 100%; height: 100%;
+                    background: Theme.canvas;
+                    VerticalLayout {
+                        padding: 14px; spacing: 10px;
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Label { text: LiveUi.selected-photo ? "Saved photo" : "Saved image"; font-weight: 700; horizontal-stretch: 1; }
+                            Action { label: "Close image"; clicked => { LiveUi.close-image(); } }
+                        }
+                        if LiveUi.photo-caption-above && LiveUi.photo-caption != "" : Label {
+                            text: LiveUi.photo-caption; wrap: word-wrap; overflow: elide; max-height: 54px;
+                        }
+                        Rectangle {
+                            vertical-stretch: 1;
+                            background: Theme.surface; border-radius: 10px;
+                            if LiveUi.image-ready : Image {
+                                source: LiveUi.saved-pixels;
+                                image-fit: contain;
+                                width: parent.width; height: parent.height;
+                                accessible-role: image;
+                                accessible-label: "Preview of the saved attachment";
+                            }
+                            if !LiveUi.image-ready : Label {
+                                text: LiveUi.image-status;
+                                width: parent.width - 20px; x: 10px; wrap: word-wrap;
+                                horizontal-alignment: center;
+                            }
+                        }
+                        if !LiveUi.photo-caption-above && LiveUi.photo-caption != "" : Label {
+                            text: LiveUi.photo-caption; wrap: word-wrap; overflow: elide; max-height: 54px;
+                        }
+                    }
+                }
+                if LiveUi.send-photo-token != "" && !LiveUi.finding : Rectangle {
+                    width: 100%; height: 100%;
+                    background: Theme.canvas;
+                    VerticalLayout {
+                        padding: 14px; spacing: 10px;
+                        Label { text: (LiveUi.send-document-name != "" ? "Send document to " : LiveUi.send-video-preview ? "Send video to " : "Send photo to ") + LiveUi.title; font-weight: 700; overflow: elide; }
+                        if LiveUi.send-video-preview || LiveUi.send-document-name != "" : Label {
+                            text: LiveUi.send-document-name == "" ? LiveUi.send-video-details : LiveUi.send-document-name + " · " + LiveUi.send-video-details;
+                            wrap: word-wrap;
+                            color: Theme.muted;
+                        }
+                        if !LiveUi.send-video-preview && LiveUi.send-document-name == "" : Rectangle {
+                            vertical-stretch: 1; background: Theme.surface; border-radius: 10px;
+                            Image {
+                                source: LiveUi.send-photo-pixels; image-fit: contain;
+                                width: parent.width; height: parent.height;
+                                accessible-role: image;
+                                accessible-label: "Preview of the photo to send";
+                            }
+                        }
+                        Field { placeholder: "Optional caption"; value <=> LiveUi.send-photo-caption; }
+                        HorizontalLayout {
+                            spacing: 6px; alignment: start;
+                            Action { label: LiveUi.send-document-name != "" ? "Send document" : LiveUi.send-video-preview ? "Send video" : "Send photo"; strong: true; clicked => { LiveUi.confirm-photo(); } }
+                            Action { label: "Cancel"; clicked => { LiveUi.cancel-transfer(); } }
+                        }
+                    }
+                }
+            }
+            if LiveUi.chat != "" && LiveUi.selected != "" && LiveUi.send-photo-token == "" && !LiveUi.forward-open && LiveUi.reply == "" && LiveUi.edit == "" && LiveUi.confirm-delete == 0 : HorizontalLayout {
+                alignment: start; padding: 5px; spacing: 5px;
+                if LiveUi.pin-change-allowed && LiveUi.pin-confirm-id == "" : Action {
+                    label: LiveUi.pin-selected ? "Unpin message" : "Pin message";
+                    enabled: !LiveUi.pin-changing && !LiveUi.finding && !LiveUi.image-open;
+                    clicked => {
+                        LiveUi.pin-confirm-id = LiveUi.selected;
+                        LiveUi.pin-confirm-value = !LiveUi.pin-selected;
+                    }
+                }
+                if LiveUi.can-reply && LiveUi.can-send : Action {
+                    label: "Reply"; enabled: !LiveUi.finding; clicked => { root.begin-reply(); }
+                }
+                if LiveUi.can-edit && LiveUi.can-send : Action {
+                    label: "Edit"; enabled: !LiveUi.finding; clicked => { root.begin-edit(); }
+                }
+                if LiveUi.can-delete : Action { label: "Delete for me"; clicked => { LiveUi.confirm-delete = 1; } }
+                if LiveUi.can-revoke : Action { label: "Delete for all"; clicked => { LiveUi.confirm-delete = 2; } }
+            }
+            if LiveUi.chat != "" && LiveUi.selected != "" && !LiveUi.finding && !LiveUi.image-open && LiveUi.reply == ""
+                && LiveUi.edit == "" && LiveUi.confirm-delete == 0 : VerticalLayout {
+                padding-left: 10px; padding-right: 10px; spacing: 4px;
+                if LiveUi.selected-spoiler || LiveUi.can-copy : HorizontalLayout {
+                    alignment: start; spacing: 5px;
+                    if LiveUi.selected-spoiler : Action {
+                        label: LiveUi.revealed-id == LiveUi.selected ? "Hide spoiler" : "Reveal spoiler";
+                        clicked => { LiveUi.toggle-spoiler(); }
+                    }
+                    if LiveUi.can-copy : Action {
+                        label: "Copy text";
+                        clicked => { root.copy-visible(LiveUi.selected-body); }
+                    }
+                }
+                for link in LiveUi.selected-links : HorizontalLayout {
+                    spacing: 6px;
+                    Label { text: link; color: Theme.accent; overflow: elide; horizontal-stretch: 1; }
+                    Action { label: "Copy link"; clicked => { root.copy-visible(link); } }
+                }
+                if LiveUi.formatted-edit : Label {
+                    text: "Editing formatted text is unavailable.";
+                    color: Theme.muted; wrap: word-wrap;
+                }
+            }
+            if (LiveUi.reaction-available || LiveUi.can-forward) && LiveUi.selected != "" && !LiveUi.forward-open && !LiveUi.finding
+                && !LiveUi.image-open && LiveUi.reply == "" && LiveUi.edit == "" && LiveUi.confirm-delete == 0 : VerticalLayout {
+                padding-left: 10px; padding-right: 10px; spacing: 4px;
+                HorizontalLayout {
+                    alignment: start; spacing: 5px;
+                    if LiveUi.can-forward : Action {
+                        label: "Forward"; enabled: !LiveUi.forward-busy;
+                        clicked => { LiveUi.open-forward(); }
+                    }
+                    if LiveUi.reaction-available : Action {
+                        label: LiveUi.reaction-open ? "Close reactions" : "Reactions";
+                        clicked => { LiveUi.show-reactions(!LiveUi.reaction-open); }
+                    }
+                    if LiveUi.reaction-open : Action {
+                        label: "Check choices"; enabled: !LiveUi.reaction-busy;
+                        clicked => { LiveUi.check-reactions(); }
+                    }
+                }
+                if LiveUi.reaction-open && LiveUi.reaction-choices.length > 0 : HorizontalLayout {
+                    alignment: start; spacing: 5px;
+                    for choice in LiveUi.reaction-choices : Action {
+                        label: choice.label; accessible-label: choice.hint;
+                        selected: choice.chosen; enabled: !LiveUi.reaction-busy;
+                        clicked => { LiveUi.change-reaction(choice.emoji, !choice.chosen); }
+                    }
+                }
+                if LiveUi.reaction-open && LiveUi.reaction-notice != "" : Label {
+                    text: LiveUi.reaction-notice; wrap: word-wrap; color: Theme.muted;
+                }
+            }
+            if LiveUi.pin-confirm-id != "" && !LiveUi.finding : HorizontalLayout {
+                alignment: start; padding: 5px; spacing: 6px;
+                Action {
+                    label: LiveUi.pin-confirm-value ? "Confirm pin for both people" : "Confirm unpin for both people";
+                    strong: true; enabled: !LiveUi.pin-changing;
+                    clicked => {
+                        LiveUi.change-message-pin(LiveUi.pin-confirm-id, LiveUi.pin-confirm-value);
+                        LiveUi.pin-confirm-id = "";
+                    }
+                }
+                Action { label: "Cancel"; clicked => { LiveUi.pin-confirm-id = ""; } }
+            }
+            if LiveUi.pin-status != "" : Label {
+                text: LiveUi.pin-status; color: Theme.muted; wrap: word-wrap;
+            }
+            if LiveUi.forward-status != "" : Label {
+                text: LiveUi.forward-status; color: Theme.muted; wrap: word-wrap;
+            }
+            if LiveUi.selected-file != "" && !LiveUi.forward-open && LiveUi.file-mode == 0 : HorizontalLayout {
+                padding: 5px; spacing: 6px;
+                Label { text: LiveUi.selected-file; overflow: elide; horizontal-stretch: 1; color: Theme.muted; }
+                if LiveUi.can-preview : Action {
+                    label: "View image";
+                    enabled: !LiveUi.transfer-busy && !LiveUi.image-open && !LiveUi.finding;
+                    clicked => { LiveUi.view-image(); }
+                }
+                Action {
+                    label: LiveUi.save-file-label;
+                    enabled: !LiveUi.transfer-busy && !LiveUi.image-open && !LiveUi.finding;
+                    clicked => { LiveUi.file-path = ""; LiveUi.file-mode = 2; }
+                }
+            }
+            if LiveUi.audio-saved && !LiveUi.forward-open && !LiveUi.finding && LiveUi.file-mode == 0 : HorizontalLayout {
+                padding: 5px; spacing: 6px;
+                if LiveUi.audio-allowed : Action {
+                    label: LiveUi.audio-playing ? (LiveUi.audio-paused ? "Resume" : "Pause") : "Play saved audio";
+                    enabled: !LiveUi.audio-playing || LiveUi.audio-started;
+                    clicked => { LiveUi.audio-action(LiveUi.audio-playing); }
+                }
+                if LiveUi.audio-playing : Action {
+                    label: "Stop";
+                    clicked => { LiveUi.stop-audio(); }
+                }
+                Label {
+                    horizontal-stretch: 1;
+                    color: Theme.muted;
+                    text: !LiveUi.audio-allowed ? "In-app playback is unavailable on this platform or while Streamer mode is on."
+                        : LiveUi.audio-notice + (LiveUi.audio-elapsed == "" ? "" : "  " + LiveUi.audio-elapsed);
+                    overflow: elide;
+                }
+            }
+            if LiveUi.file-mode != 0 : Rectangle {
+                min-height: 73px; background: Theme.panel;
+                VerticalLayout {
+                    padding: 8px; spacing: 5px;
+                    Label {
+                        text: LiveUi.file-mode == 1 ? "Choose a local file to send as a document" : LiveUi.file-mode == 3 ? "Choose a local PNG or JPEG (up to 10 MB)" : LiveUi.file-mode == 4 ? "Choose a local H.264 MP4 (up to 64 MiB)" : "Choose a new full path to save this file";
+                        color: Theme.muted; overflow: elide;
+                    }
+                    HorizontalLayout {
+                        spacing: 5px;
+                        Field {
+                            placeholder: LiveUi.file-mode == 2 ? "Absolute save path and filename" : "Absolute file path";
+                            value <=> LiveUi.file-path;
+                        }
+                        Action {
+                            label: LiveUi.file-mode == 1 ? "Review file" : LiveUi.file-mode == 3 ? "Preview photo" : LiveUi.file-mode == 4 ? "Review video" : "Download";
+                            strong: true; enabled: LiveUi.file-path != "" && !LiveUi.transfer-busy;
+                            clicked => {
+                                if LiveUi.file-mode == 1 { LiveUi.attach(LiveUi.file-path); }
+                                else if LiveUi.file-mode == 3 { LiveUi.prepare-photo(LiveUi.file-path); }
+                                else if LiveUi.file-mode == 4 { LiveUi.prepare-video(LiveUi.file-path); }
+                                else { LiveUi.download(LiveUi.file-path); }
+                                LiveUi.file-mode = 0;
+                                LiveUi.file-path = "";
+                            }
+                        }
+                        Action { label: "Cancel"; clicked => { LiveUi.file-mode = 0; LiveUi.file-path = ""; } }
+                    }
+                }
+            }
+            if LiveUi.transfer-status != "" : Rectangle {
+                height: 45px; background: Theme.surface;
+                VerticalLayout {
+                    padding: 5px; spacing: 4px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Label { text: LiveUi.transfer-status; overflow: elide; horizontal-stretch: 1; }
+                        if LiveUi.transfer-busy : Label { text: LiveUi.transfer-percent + "%"; color: Theme.muted; }
+                        if LiveUi.transfer-cancelable : Action { label: "Cancel transfer"; clicked => { LiveUi.cancel-transfer(); } }
+                    }
+                    if LiveUi.transfer-busy : Rectangle {
+                        height: 3px; background: Theme.line;
+                        Rectangle { x: 0px; width: parent.width * LiveUi.transfer-percent / 100; background: Theme.accent; }
+                    }
+                }
+            }
+            if LiveUi.recovery-pending : VerticalLayout {
+                padding: 8px;
+                spacing: 5px;
+                Label {
+                    text: LiveUi.recovery-here
+                        ? (LiveUi.recovery-forward ? "Forward delivery unknown. Check this destination before clearing the warning."
+                            : LiveUi.recovery-media ? "Attachment delivery unknown. Check this conversation before clearing the warning."
+                            : "Delivery unknown. Check the conversation before retrying.")
+                        : (LiveUi.recovery-title == "" ? "A previous send needs review." : "Review the previous send in " + LiveUi.recovery-title + ".");
+                    wrap: word-wrap;
+                    color: Theme.muted;
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 5px;
+                    if !LiveUi.recovery-here : Action {
+                        label: LiveUi.recovery-forward ? "Open destination" : "Open original conversation";
+                        clicked => { LiveUi.open-recovery(); }
+                    }
+                    if LiveUi.recovery-here && !LiveUi.recovery-confirm && !LiveUi.recovery-media : Action {
+                        label: "Keep as draft";
+                        clicked => { LiveUi.resolve-recovery(false); }
+                    }
+                    if LiveUi.recovery-here && !LiveUi.recovery-confirm : Action {
+                        label: LiveUi.recovery-media ? "I checked this conversation" : "Already delivered";
+                        clicked => { LiveUi.recovery-confirm = true; }
+                    }
+                    if LiveUi.recovery-here && LiveUi.recovery-confirm : Action {
+                        label: LiveUi.recovery-forward ? "Clear forwarding warning" : LiveUi.recovery-media ? "Clear attachment warning" : "Clear delivered draft";
+                        clicked => { LiveUi.recovery-confirm = false; LiveUi.resolve-recovery(true); }
+                    }
+                    if LiveUi.recovery-here && LiveUi.recovery-confirm : Action {
+                        label: "Cancel";
+                        clicked => { LiveUi.recovery-confirm = false; }
+                    }
+                }
+            }
+            if LiveUi.confirm-delete != 0 : HorizontalLayout {
+                alignment: start; padding: 5px; spacing: 5px;
+                Action {
+                    label: LiveUi.confirm-delete == 1 ? "Confirm delete for me" : "Confirm delete for everyone";
+                    enabled: !LiveUi.writing; strong: true;
+                    clicked => { LiveUi.delete(LiveUi.confirm-delete == 2); LiveUi.confirm-delete = 0; }
+                }
+                Action { label: "Cancel"; clicked => { LiveUi.confirm-delete = 0; } }
+            }
+            if LiveUi.reply != "" || LiveUi.edit != "" : HorizontalLayout {
+                padding: 5px; spacing: 5px;
+                Label { text: (LiveUi.edit != "" ? "Editing: " : "Replying to: ") + LiveUi.selected-body; overflow: elide; horizontal-stretch: 1; }
+                Action {
+                    label: "Cancel";
+                    clicked => {
+                        if LiveUi.edit != "" { LiveUi.draft = LiveUi.original-draft; LiveUi.original-draft = ""; }
+                        LiveUi.reply = ""; LiveUi.edit = "";
+                    }
+                }
+            }
+            if LiveUi.chat != "" && !LiveUi.can-send : Label { height: 28px; text: LiveUi.forum-open ? (LiveUi.forum-topic == 0 ? "Choose a topic to open its conversation." : "Topic sending requires an open topic, permission, and a saved profile.") : "Sending is unavailable in this chat."; color: Theme.muted; horizontal-alignment: center; }
+            Rectangle {
+                visible: LiveUi.chat != "" && (LiveUi.can-send || LiveUi.can-attach || LiveUi.can-send-photo || LiveUi.can-send-video);
+                height: LiveUi.chat != "" && (LiveUi.can-send || LiveUi.can-attach || LiveUi.can-send-photo || LiveUi.can-send-video) ? 62px : 0px;
+                background: Theme.panel;
+                HorizontalLayout {
+                    padding: 10px; spacing: 6px;
+                    if LiveUi.can-attach : Action {
+                        label: "Attach";
+                        enabled: !LiveUi.finding && !LiveUi.transfer-busy && !LiveUi.image-open;
+                        clicked => { LiveUi.file-path = ""; LiveUi.file-mode = 1; }
+                    }
+                    if LiveUi.can-send-photo : Action {
+                        label: "Photo";
+                        enabled: !LiveUi.finding && !LiveUi.transfer-busy && !LiveUi.image-open && !LiveUi.forward-open;
+                        clicked => { LiveUi.file-path = ""; LiveUi.file-mode = 3; }
+                    }
+                    if LiveUi.can-send-video : Action {
+                        label: "Video";
+                        enabled: !LiveUi.finding && !LiveUi.transfer-busy && !LiveUi.image-open && !LiveUi.forward-open;
+                        clicked => { LiveUi.file-path = ""; LiveUi.file-mode = 4; }
+                    }
+                    composer := Field {
+                        value <=> LiveUi.draft;
+                        placeholder: "Write a Telegram message";
+                        enabled: !LiveUi.finding && !LiveUi.writing && !LiveUi.recovery-here && LiveUi.send-photo-token == "" && LiveUi.can-send;
+                        changed-text(value) => { if LiveUi.edit == "" { LiveUi.draft-changed(value); } }
+                        submitted(_) => { if !LiveUi.recovery-pending { LiveUi.write(); } }
+                    }
+                    Action {
+                        label: LiveUi.edit != "" ? "Save edit" : "Send";
+                        strong: true;
+                        enabled: !LiveUi.finding && !LiveUi.writing && !LiveUi.recovery-pending && LiveUi.send-photo-token == "" && LiveUi.can-send;
+                        clicked => { LiveUi.write(); }
+                    }
+                }
+            }
+            if LiveUi.notice != "" : Label {
+                height: 34px; text: LiveUi.notice; color: Theme.muted; wrap: word-wrap; horizontal-alignment: center;
+            }
+        }
+    }
+}

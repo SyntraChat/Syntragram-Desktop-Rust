@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 
 pub const VERSION: &str = "1.8.72";
+pub const COMMIT: &str = "54c71aa51458b0e4ab6cab2fda1fb61a35ccf607";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Auth {

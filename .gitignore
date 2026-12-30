@@ -9,3 +9,6 @@
 /.tooling/
 /accounts/
 *.zip
+
+/dist/
+/packaging/**/__pycache__/

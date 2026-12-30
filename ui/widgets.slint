@@ -1,0 +1,114 @@
+export global Theme {
+    in property <color> canvas: #000000;
+    in property <color> rail: #110d1b;
+    in property <color> panel: #15111e;
+    in property <color> surface: #1d172b;
+    in property <color> selected: #2b2040;
+    in property <color> line: #30263d;
+    in property <color> ink: #f3edfe;
+    in property <color> muted: #b6abc9;
+    in property <color> accent: #ad8bfa;
+    in property <color> requested-accent: #ad8bfa;
+    in property <float> text-scale: 1;
+}
+
+export component Label inherits Text {
+    color: Theme.ink;
+    vertical-alignment: center;
+    font-size: 13px * Theme.text-scale;
+}
+
+export component Action inherits Rectangle {
+    in property <string> label;
+    in property <bool> strong;
+    in property <bool> selected;
+    in property <bool> enabled: true;
+    callback clicked;
+    min-height: 34px;
+    min-width: caption.preferred-width + 18px;
+    border-radius: 8px;
+    border-width: keys.has-focus ? 2px : 1px;
+    border-color: keys.has-focus || root.selected ? Theme.accent : Theme.line;
+    background: root.strong || root.selected ? Theme.selected : tap.has-hover && root.enabled ? Theme.surface : Theme.panel;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    forward-focus: keys;
+    public function activate() { keys.focus(); }
+    caption := Label {
+        text: root.label;
+        font-weight: root.strong || root.selected ? 700 : 500;
+        font-size: 12px;
+        horizontal-alignment: center;
+        color: root.enabled ? Theme.ink : Theme.muted;
+    }
+    tap := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { keys.focus(); root.clicked(); }
+    }
+    keys := FocusScope {
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == Key.Space {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+export component Field inherits Rectangle {
+    in-out property <string> value <=> input.text;
+    in property <string> placeholder;
+    in property <bool> secret;
+    in property <bool> enabled: true;
+    callback changed-text(string);
+    callback submitted(string);
+    min-height: 39px;
+    min-width: 80px;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.line;
+    border-radius: 8px;
+    background: Theme.canvas;
+    forward-focus: input;
+    public function activate() { input.focus(); }
+    Label {
+        x: 11px;
+        width: parent.width - 22px;
+        text: root.value == "" ? root.placeholder : "";
+        color: Theme.muted;
+    }
+    input := TextInput {
+        x: 11px;
+        width: parent.width - 22px;
+        height: parent.height;
+        single-line: true;
+        vertical-alignment: center;
+        color: Theme.ink;
+        font-size: 13px * Theme.text-scale;
+        input-type: root.secret ? InputType.password : InputType.text;
+        enabled: root.enabled;
+        accessible-label: root.placeholder;
+        edited => { root.changed-text(self.text); }
+        accepted => { root.submitted(self.text); }
+    }
+}
+
+export component Avatar inherits Rectangle {
+    in property <string> initials;
+    in property <bool> emphasized;
+    border-radius: self.width / 2;
+    border-width: 1px;
+    border-color: Theme.line;
+    background: root.emphasized ? Theme.selected : Theme.surface;
+    Label {
+        text: root.initials;
+        color: Theme.ink;
+        font-weight: 700;
+        horizontal-alignment: center;
+    }
+}

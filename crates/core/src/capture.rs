@@ -24,9 +24,11 @@ impl<B: CaptureBackend> CaptureController<B> {
     }
 
     pub fn toggle(&mut self) -> CaptureStatus {
-        self.status = self.backend.apply(
-            self.status != CaptureStatus::Excluded && self.status != CaptureStatus::Unverified,
-        );
+        self.status = match self.status {
+            CaptureStatus::Off => self.backend.apply(true),
+            CaptureStatus::Excluded | CaptureStatus::Unverified => self.backend.apply(false),
+            CaptureStatus::Unsupported => CaptureStatus::Off,
+        };
         self.status
     }
 
@@ -73,6 +75,19 @@ mod tests {
         assert_eq!(controller.toggle(), CaptureStatus::Excluded);
         controller.restore();
         assert!(!controller.backend.excluded.get());
+    }
+
+    #[test]
+    fn unsupported_streamer_request_can_be_turned_off() {
+        struct Unsupported;
+        impl CaptureBackend for Unsupported {
+            fn apply(&self, _: bool) -> CaptureStatus {
+                CaptureStatus::Unsupported
+            }
+        }
+        let mut controller = CaptureController::new(Unsupported);
+        assert_eq!(controller.toggle(), CaptureStatus::Unsupported);
+        assert_eq!(controller.toggle(), CaptureStatus::Off);
     }
 
     #[test]

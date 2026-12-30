@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Syntragram
+Comment=Independent native Telegram client
+Exec=syntragram
+TryExec=syntragram
+Icon=org.syntrachat.Syntragram
+Terminal=false
+Categories=Network;InstantMessaging;
