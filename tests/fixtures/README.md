@@ -90,6 +90,8 @@ The same smoke exercises a photo from a read-only channel into a basic group and
 
 On Linux run `SYNTRAGRAM_SMOKE_VIDEO=1 sh tests/fixtures/release-smoke.sh` with FFmpeg installed. It creates two silent color clips and verifies byte-for-byte exports for a normal video and a video note in General. The fixture holds one download at 50% and sends a late completion when canceled. It checks that explicit cancel and changing the selected message leave no destination file. It also checks protected and spoiler-covered videos and rejects mismatched topic selection.
 
+On Linux, set `SYNTRAGRAM_SMOKE_VIDEO_PLAYBACK=1` instead to also exercise the actual FFprobe and FFplay path with SDL dummy outputs. This checks explicit playback, exact file and topic matching, Streamer mode, and stopping when navigating out of a topic. It requires FFmpeg with libx264, FFprobe, and FFplay. Use `unshare -Urn -- sh tests/fixtures/release-smoke.sh` where user namespaces are available to isolate the fixture from the network.
+
 ## Windows portable audio smoke
 
 Use a PowerShell session on a Windows x64 development machine with the locked Rust build prerequisites, FFmpeg with libopus and libmp3lame, and the trusted audio DLLs described in the [Windows preview guide](../../WINDOWS_PREVIEW.md#optional-portable-audio-playback). From the checkout, build the fixture and generate silence:
@@ -124,3 +126,15 @@ Put the audio DLLs beside the executable before launch. Open Connect, enter the 
 ## Forum attachments
 
 Run `SYNTRAGRAM_SMOKE_FORUM_MEDIA=1 sh tests/fixtures/release-smoke.sh` with FFmpeg and FFprobe installed. The offline fixture submits document, photo, and video requests in two synthetic topics. It checks closed topics, type-specific denial, stale confirmation, a changed MP4, mismatched delivery updates, topic switching, and review after reopening an interrupted send. It creates a synthetic MP4 locally and never connects to Telegram.
+
+## Audio and voice-note sending
+
+Run `SYNTRAGRAM_SMOKE_AUDIO_SEND=1 sh tests/fixtures/release-smoke.sh` on Linux with FFmpeg and FFprobe. The fixture generates silent MP3 and mono Ogg/Opus files, then uses the forum attachment smoke to verify both native TDLib request shapes, unchanged staged bytes, explicit recipient confirmation, per-type permission, closed topics, stale and canceled review, changed files, and encrypted recovery after an interrupted voice send. The fixture does not contact Telegram.
+
+## Voice recording
+
+Run `SYNTRAGRAM_SMOKE_RECORDING=1 sh tests/fixtures/release-smoke.sh` on Linux with FFmpeg, FFprobe, and libsndfile with Opus encoding support. The test build injects one second of silent PCM or a synthetic microphone-denied result. It checks the recording lifecycle, permission, cancel, loss of focus, Streamer and topic transitions, native Opus encoding and readback, explicit topic send, and interrupted-delivery review. The fixture opens neither a microphone nor a Telegram session.
+
+## QR authorization
+
+On Linux with private tmpfs storage under `/dev/shm` and no active swap, run `SYNTRAGRAM_SMOKE_QR=1 unshare -Urn -- sh tests/fixtures/release-smoke.sh`. The synthetic TDLib library checks explicit QR requests, replacement, replay and invalid links, Streamer revocation, transition through two-step verification, cancellation and rejection on saved profiles. Unit tests drive the display expiry directly. The fixture never connects to Telegram.

@@ -98,6 +98,13 @@ export component MainWindow inherits Window {
     in-out property <bool> profiles-open;
     in-out property <bool> logout-confirm;
     in property <bool> auth-ready;
+    in property <bool> qr-platform-supported;
+    in property <bool> qr-can-request;
+    in property <bool> qr-in-progress;
+    in property <bool> qr-visible;
+    in property <image> qr-image;
+    callback begin-qr-auth();
+    callback request-qr();
     in-out property <int> page: 0;
     property <bool> wide: true;
     property <int> appearance-return-page;
@@ -511,6 +518,11 @@ export component MainWindow inherits Window {
                             Action { label: root.test-network ? "Start test session" : "Start TDLib"; strong: true; enabled: !root.setup-running; clicked => { root.connect-telegram(); } }
                             Action { label: root.profiles-open ? "Hide profiles" : "Local profiles"; clicked => { root.profiles-open = !root.profiles-open; if !root.profiles-open { root.clear-profile-form(); } } }
                         }
+                        if root.qr-platform-supported && !root.auth-started && !root.restart-required && !root.profiles-open : Action {
+                            label: "Start temporary session for QR";
+                            enabled: !root.setup-running && root.capture-state == 0;
+                            clicked => { root.begin-qr-auth(); }
+                        }
                         if root.profiles-open && !root.auth-started && !root.restart-required : VerticalLayout {
                             alignment: start; spacing: 8px;
                             Label { text: "Local profiles"; font-weight: 700; }
@@ -589,10 +601,28 @@ export component MainWindow inherits Window {
                             }
                             Action { label: "Continue"; strong: true; enabled: !root.auth-busy; clicked => { if root.submit-auth(credential.value) { credential.value = ""; } } }
                         }
+                        if root.qr-can-request : Action {
+                            label: "Show QR code";
+                            enabled: !root.auth-busy && root.capture-state == 0;
+                            clicked => { root.request-qr(); }
+                        }
+                        if root.qr-visible && root.qr-in-progress && root.capture-state == 0 : HorizontalLayout {
+                            alignment: start;
+                            Image {
+                                width: 232px; height: 232px;
+                                source: root.qr-image;
+                                image-fit: contain;
+                                image-rendering: pixelated;
+                            }
+                        }
                         if root.auth-ready : Action { label: "Open live chats"; strong: true; clicked => { root.page = 3; } }
                         if root.auth-started && !root.restart-required && !root.logout-confirm : HorizontalLayout {
                             alignment: start; spacing: 8px;
-                            Action { label: "Disconnect to switch"; enabled: !root.auth-busy || root.auth-label != ""; clicked => { root.disconnect(); } }
+                            Action {
+                                label: root.qr-in-progress ? "Cancel QR and disconnect" : "Disconnect to switch";
+                                enabled: root.qr-in-progress || !root.auth-busy || root.auth-label != "";
+                                clicked => { root.disconnect(); }
+                            }
                             if root.auth-ready : Action { label: "Log out"; enabled: !root.auth-busy; clicked => { root.logout-confirm = true; } }
                         }
                         if root.logout-confirm && root.auth-ready : Label {

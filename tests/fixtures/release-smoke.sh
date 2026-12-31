@@ -34,10 +34,14 @@ export SYNTRAGRAM_FIXTURE_SEND_LOG="$fixture_dir/send-log"
 export SYNTRAGRAM_FIXTURE_EXPECT_NETWORK=test SYNTRAGRAM_FIXTURE_FORWARD=1 SYNTRAGRAM_FIXTURE_FORUM=1
 export SYNTRAGRAM_TEST_API_ID=43 SYNTRAGRAM_TEST_API_HASH=00000000000000000000000000000000
 export XDG_CONFIG_HOME="$fixture_dir/config"
+if [ "${SYNTRAGRAM_SMOKE_VIDEO_PLAYBACK:-}" = 1 ]; then
+    export SYNTRAGRAM_SMOKE_VIDEO=1 SYNTRAGRAM_SMOKE_VIDEO_PLAYBACK
+    export SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software SDL_AUDIODRIVER=dummy
+fi
 if [ "${SYNTRAGRAM_SMOKE_VIDEO:-}" = 1 ]; then
     export SYNTRAGRAM_FIXTURE_VIDEO="$fixture_dir"
-    ffmpeg -v error -f lavfi -i color=c=blue:s=160x90:r=12 -t 2 -an -c:v mpeg4 "$fixture_dir/video.mp4"
-    ffmpeg -v error -f lavfi -i color=c=green:s=96x96:r=12 -t 2 -an -c:v mpeg4 "$fixture_dir/note.mp4"
+    ffmpeg -v error -f lavfi -i color=c=blue:s=160x90:r=12 -t 2 -an -c:v libx264 -pix_fmt yuv420p "$fixture_dir/video.mp4"
+    ffmpeg -v error -f lavfi -i color=c=green:s=96x96:r=12 -t 2 -an -c:v libx264 -pix_fmt yuv420p "$fixture_dir/note.mp4"
 fi
 if [ "${SYNTRAGRAM_SMOKE_AUDIO:-}" = 1 ]; then
     export SYNTRAGRAM_SMOKE_AUDIO SDL_AUDIODRIVER=dummy
@@ -48,8 +52,21 @@ if [ "${SYNTRAGRAM_SMOKE_AUDIO:-}" = 1 ]; then
     SDL_AUDIODRIVER=syntragram_invalid_driver cargo test --locked --offline --bin syntragram \
         playback::native::tests::reports_unavailable_output -- --ignored --exact
 fi
+if [ "${SYNTRAGRAM_SMOKE_PUBLIC_LOOKUP:-}" = 1 ]; then
+    export SYNTRAGRAM_FIXTURE_PUBLIC_LOOKUP=1
+fi
 cargo test --locked --offline --bin syntragram tdlib::tests::release_fixture_round_trip \
     -- --ignored --exact --nocapture
+if [ "${SYNTRAGRAM_SMOKE_RECORDING:-}" = 1 ]; then
+    export SYNTRAGRAM_SMOKE_AUDIO_SEND=1
+    export SYNTRAGRAM_FIXTURE_RECORDING="$fixture_dir/recording-input"
+fi
+if [ "${SYNTRAGRAM_SMOKE_AUDIO_SEND:-}" = 1 ]; then
+    export SYNTRAGRAM_SMOKE_FORUM_MEDIA=1
+    export SYNTRAGRAM_FIXTURE_OUTBOUND_AUDIO="$fixture_dir"
+    ffmpeg -v error -f lavfi -i anullsrc=r=44100:cl=stereo -t 2 -c:a libmp3lame "$fixture_dir/outbound.mp3"
+    ffmpeg -v error -f lavfi -i anullsrc=r=48000:cl=mono -t 2 -c:a libopus "$fixture_dir/outbound.ogg"
+fi
 if [ "${SYNTRAGRAM_SMOKE_VIDEO_SEND:-}" = 1 ] || [ "${SYNTRAGRAM_SMOKE_FORUM_MEDIA:-}" = 1 ]; then
     export SYNTRAGRAM_FIXTURE_OUTBOUND_VIDEO="$fixture_dir/outbound.mp4"
     export SYNTRAGRAM_FFPROBE="$(command -v ffprobe)"
@@ -71,5 +88,12 @@ fi
 if [ "${SYNTRAGRAM_SMOKE_FORUM_MEDIA:-}" = 1 ]; then
     export SYNTRAGRAM_FIXTURE_FORUM_MEDIA="$fixture_dir/forum-media-log"
     cargo test --locked --offline --bin syntragram tdlib::tests::release_fixture_forum_attachments \
+        -- --ignored --exact --nocapture
+fi
+
+
+if [ "${SYNTRAGRAM_SMOKE_QR:-}" = 1 ]; then
+    export SYNTRAGRAM_FIXTURE_QR_REQUESTS="$fixture_dir/qr-request-count"
+    cargo test --locked --offline --bin syntragram tdlib::tests::release_fixture_qr_login \
         -- --ignored --exact --nocapture
 fi

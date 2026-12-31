@@ -9,6 +9,7 @@ pub enum Auth {
     Starting,
     Parameters,
     Phone,
+    Qr,
     Code,
     Password,
     Ready,
@@ -22,6 +23,7 @@ impl Auth {
         Some(match update.get("@type")?.as_str()? {
             "authorizationStateWaitTdlibParameters" => Self::Parameters,
             "authorizationStateWaitPhoneNumber" => Self::Phone,
+            "authorizationStateWaitOtherDeviceConfirmation" => Self::Qr,
             "authorizationStateWaitCode" => Self::Code,
             "authorizationStateWaitPassword" => Self::Password,
             "authorizationStateReady" => Self::Ready,
@@ -74,6 +76,11 @@ mod tests {
             json!({"@type":"checkAuthenticationPassword","password":" synthetic ","@extra":19})
         );
         assert!(Auth::Ready.credential("dummy").is_none());
+        assert_eq!(
+            Auth::from_update(&json!({"@type":"authorizationStateWaitOtherDeviceConfirmation"})),
+            Some(Auth::Qr)
+        );
+        assert!(Auth::Qr.credential("+1234").is_none());
         assert!(Auth::Phone.credential("dummy").is_none());
         assert_eq!(
             Auth::from_update(&json!({"@type":"authorizationStateWaitRegistration"})),

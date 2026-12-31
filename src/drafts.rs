@@ -91,15 +91,26 @@ pub enum Media {
     Document,
     Photo,
     Video,
+    Audio,
+    Voice,
     Forward,
 }
 
 impl Media {
+    pub fn from_audio(kind: syntragram_core::live::AudioKind) -> Self {
+        match kind {
+            syntragram_core::live::AudioKind::Track => Self::Audio,
+            syntragram_core::live::AudioKind::Voice => Self::Voice,
+        }
+    }
+
     pub fn message_type(self) -> &'static str {
         match self {
             Self::Document => "messageDocument",
             Self::Photo => "messagePhoto",
             Self::Video => "messageVideo",
+            Self::Audio => "messageAudio",
+            Self::Voice => "messageVoiceNote",
             Self::Forward => unreachable!("forwarding expects the selected message type"),
         }
     }

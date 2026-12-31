@@ -23,7 +23,7 @@ ldd ./syntragram
 ldd ./lib/libtdjson.so
 ```
 
-H.264 MP4 uploads use `ffprobe` from FFmpeg. Optional voice and audio playback uses an SDL2-compatible runtime and libsndfile 1.2+ with Opus and MP3 enabled. These system dependencies are supplied by your distribution. The candidate was verified on Debian 13 x86-64 under X11. CachyOS and Wayland runtime behavior remain unverified.
+Audio and video file review uses `ffprobe` from FFmpeg. Saved MP4 playback also needs `ffplay`. Optional voice and audio playback uses an SDL2-compatible runtime and libsndfile 1.2+ with Opus and MP3 enabled. Voice recording also requires working microphone access and Ogg/Opus encoding support. These system dependencies are supplied by your distribution. The candidate was verified on Debian 13 x86-64 under X11. CachyOS and Wayland runtime behavior remain unverified.
 
 ## Load TDLib and configure your own account
 

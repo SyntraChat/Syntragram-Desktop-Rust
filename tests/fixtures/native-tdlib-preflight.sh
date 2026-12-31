@@ -28,6 +28,9 @@ exec unshare --user --map-root-user --net -- sh -eu -c '
         exit 2
     fi
     unset SYNTRAGRAM_API_ID SYNTRAGRAM_API_HASH SYNTRAGRAM_TEST_API_ID SYNTRAGRAM_TEST_API_HASH
+    # The one-argument check must select the bundle even in a configured launch shell.
+    # A different trusted binary can be supplied as the explicit second argument.
+    unset SYNTRAGRAM_TDJSON
     shift
     app=$1
     shift

@@ -20,14 +20,20 @@ image = { version = "=0.25.10", default-features = false, features = ["png", "jp
 base64 = "=0.23.1"
 tempfile = "=3.27.0"
 ring = "=0.17.14"
+qrcode = { version = "=0.15.0", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = "=5.19.1", features = ["blocking-api"] }
+ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "file_chooser"] }
+pollster = "=1.0.3"
+raw-window-handle = "=0.6.2"
+url = "=2.5.9"
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.192"
 
 [target.'cfg(windows)'.dependencies]
+rfd = { version = "=0.18.0", default-features = false }
 windows = { version = "=0.62.2", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_Foundation", "Win32_Storage_Packaging_Appx", "Win32_System_WinRT"] }
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation"] }
 raw-window-handle = "=0.6.2"

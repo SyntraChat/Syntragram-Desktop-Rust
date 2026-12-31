@@ -9,9 +9,12 @@ use std::{
 };
 
 #[cfg(any(target_os = "linux", windows))]
-mod native;
+pub(crate) mod native;
 
-#[derive(Default)]
+#[cfg(target_os = "linux")]
+mod video;
+
+#[derive(Debug, Default)]
 pub struct Privacy(AtomicU64);
 
 impl Privacy {
@@ -23,8 +26,12 @@ impl Privacy {
             });
     }
 
+    pub fn stamp(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
     pub fn blocked(&self) -> bool {
-        self.0.load(Ordering::Acquire) & 1 != 0
+        self.stamp() & 1 != 0
     }
 }
 
@@ -91,6 +98,40 @@ impl Player {
     }
 
     pub fn play(&mut self, key: MediaKey, source: &File) {
+        self.play_using(
+            key,
+            source,
+            "Opening saved audio…",
+            "Playback finished.",
+            play_file,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn play_video(
+        &mut self,
+        key: MediaKey,
+        source: &File,
+        staging: std::path::PathBuf,
+        stamp: (u64, std::time::SystemTime),
+    ) {
+        self.play_using(
+            key,
+            source,
+            "Checking saved video…",
+            "Video player closed.",
+            move |file, session| video::play(file, &staging, stamp, session),
+        );
+    }
+
+    fn play_using(
+        &mut self,
+        key: MediaKey,
+        source: &File,
+        opening: &'static str,
+        finished: &'static str,
+        play: impl FnOnce(File, &Session) -> Result<(), &'static str> + Send + 'static,
+    ) {
         if !self.available() || self.running.is_some() {
             return;
         }
@@ -99,12 +140,12 @@ impl Player {
             return;
         }
         let Ok(file) = source.try_clone() else {
-            self.status.notice = "Could not open the saved audio.";
+            self.status.notice = "Could not open the saved media.";
             return;
         };
         let initial = Status {
             active: true,
-            notice: "Opening saved audio…",
+            notice: opening,
             ..Status::default()
         };
         let session = Arc::new(Session {
@@ -115,15 +156,15 @@ impl Player {
         });
         let control = session.clone();
         match thread::Builder::new()
-            .name("syntragram-audio".into())
+            .name("syntragram-playback".into())
             .spawn(move || {
-                let result = play_file(file, &control);
+                let result = play(file, &control);
                 if !control.stopped() {
                     let mut status = control.status.lock().expect("audio status lock");
                     status.active = false;
                     status.paused = false;
                     status.notice = match result {
-                        Ok(()) => "Playback finished.",
+                        Ok(()) => finished,
                         Err(message) => message,
                     };
                     if result.is_ok() {
@@ -140,7 +181,7 @@ impl Player {
                     reported: false,
                 });
             }
-            Err(_) => self.status.notice = "Could not start the audio worker.",
+            Err(_) => self.status.notice = "Could not start the playback worker.",
         }
     }
 
@@ -187,7 +228,7 @@ impl Player {
             && self.status.active
         {
             self.status = Status {
-                notice: "The audio worker stopped unexpectedly.",
+                notice: "The playback worker stopped unexpectedly.",
                 ..Status::default()
             };
         }

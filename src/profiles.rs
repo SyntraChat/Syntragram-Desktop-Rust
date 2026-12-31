@@ -18,6 +18,7 @@ pub enum Mode {
 pub enum Startup {
     #[default]
     Temporary,
+    TemporaryQr,
     Profile {
         alias: String,
         key: String,

@@ -9,6 +9,7 @@ use std::{
     },
     thread::{self, JoinHandle},
 };
+use syntragram_core::live::AudioKind;
 use tempfile::{NamedTempFile, TempDir};
 
 pub use syntragram_core::live::FILE_LIMIT;
@@ -27,6 +28,16 @@ pub enum Job {
     },
     Video {
         source: PathBuf,
+        ticket: Ticket,
+    },
+    #[cfg(target_os = "linux")]
+    Record {
+        control: Arc<crate::recording::Control>,
+        ticket: Ticket,
+    },
+    Audio {
+        source: PathBuf,
+        kind: AudioKind,
         ticket: Ticket,
     },
     Upload {
@@ -68,22 +79,28 @@ pub struct Photo {
     pub height: u32,
 }
 
-pub struct Video {
+pub struct Inspected<T> {
     pub staged: Staged,
-    pub metadata: crate::video::Metadata,
-    source: PathBuf,
-    source_modified: std::time::SystemTime,
+    pub metadata: T,
+    source: Option<(PathBuf, std::time::SystemTime)>,
 }
 
-impl Video {
+impl<T> Inspected<T> {
     pub fn unchanged(&self) -> bool {
-        self.staged.unchanged() && unchanged(&self.source, self.staged.size, self.source_modified)
+        self.staged.unchanged()
+            && self
+                .source
+                .as_ref()
+                .is_none_or(|(path, modified)| unchanged(path, self.staged.size, *modified))
     }
 }
 
 pub enum ResultKind {
     Photo(Result<Photo, crate::preview::Error>),
-    Video(Result<Video, &'static str>),
+    Video(Result<Inspected<crate::video::Metadata>, &'static str>),
+    Audio(Result<Inspected<u32>, &'static str>),
+    #[cfg(target_os = "linux")]
+    Recording(Result<Inspected<u32>, &'static str>),
     Upload(Staged),
     Save(File),
     Preview(Result<crate::preview::Pixels, crate::preview::Error>),
@@ -123,6 +140,19 @@ impl Worker {
                         }
                         Job::Video { source, ticket } => {
                             let result = stage_video(&staging, &source, &ticket, &cancel);
+                            (ticket, result)
+                        }
+                        #[cfg(target_os = "linux")]
+                        Job::Record { control, ticket } => {
+                            let result = record_voice(&staging, &control, &cancel);
+                            (ticket, result)
+                        }
+                        Job::Audio {
+                            source,
+                            kind,
+                            ticket,
+                        } => {
+                            let result = stage_audio(&staging, &source, kind, &ticket, &cancel);
                             (ticket, result)
                         }
                         Job::Upload { source, ticket } => {
@@ -175,7 +205,7 @@ impl Drop for Worker {
     }
 }
 
-fn local_absolute(path: &Path) -> bool {
+pub(crate) fn local_absolute(path: &Path) -> bool {
     path.is_absolute()
         && !path
             .components()
@@ -300,10 +330,26 @@ fn copy_checked(
     ticket: &AtomicBool,
     ending: &AtomicBool,
 ) -> io::Result<u64> {
+    copy_until(source, dest, limit, || {
+        ticket.load(Ordering::Acquire) || ending.load(Ordering::Acquire)
+    })
+}
+
+pub fn copy_until(
+    source: &mut File,
+    dest: &mut File,
+    limit: u64,
+    canceled: impl Fn() -> bool,
+) -> io::Result<u64> {
     let mut bytes = 0;
     let mut buffer = [0; 65536];
     loop {
-        check_cancel(ticket, ending)?;
+        if canceled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "file operation canceled",
+            ));
+        }
         let got = source.read(&mut buffer)?;
         if got == 0 {
             break;
@@ -321,7 +367,12 @@ fn copy_checked(
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty file"));
     }
     dest.sync_all()?;
-    check_cancel(ticket, ending)?;
+    if canceled() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "file operation canceled",
+        ));
+    }
     Ok(bytes)
 }
 
@@ -409,14 +460,110 @@ fn stage_video(
     {
         return Ok(ResultKind::Video(Err("Choose an MP4 file.")));
     }
+    stage_inspected(staging, source, "video.mp4", ticket, ending, |path| {
+        crate::video::inspect(path, ticket, ending)
+    })
+    .map(ResultKind::Video)
+}
+
+fn stage_audio(
+    staging: &Path,
+    source: &Path,
+    kind: AudioKind,
+    ticket: &AtomicBool,
+    ending: &AtomicBool,
+) -> io::Result<ResultKind> {
+    let extension = crate::audio_send::extension(kind);
+    if !source
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case(extension)
+                || (kind == AudioKind::Voice && ext.eq_ignore_ascii_case("opus"))
+        })
+    {
+        let message = match kind {
+            AudioKind::Track => "Choose an MP3 track. Other formats can be sent as documents.",
+            AudioKind::Voice => "Choose a mono Ogg/Opus file (.ogg or .opus).",
+        };
+        return Ok(ResultKind::Audio(Err(message)));
+    }
+    let name = format!("audio.{extension}");
+    stage_inspected(staging, source, &name, ticket, ending, |path| {
+        crate::audio_send::inspect(path, kind, || {
+            ticket.load(Ordering::Acquire) || ending.load(Ordering::Acquire)
+        })
+    })
+    .map(ResultKind::Audio)
+}
+
+#[cfg(target_os = "linux")]
+fn record_voice(
+    staging: &Path,
+    control: &crate::recording::Control,
+    ending: &AtomicBool,
+) -> io::Result<ResultKind> {
+    use crate::playback::native::capture;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if let Err(problem) = capture::check_encoder() {
+        return Ok(ResultKind::Recording(Err(problem)));
+    }
+    let samples = match capture::acquire(control, ending) {
+        Ok(samples) => samples,
+        Err(problem) => return Ok(ResultKind::Recording(Err(problem))),
+    };
+    if control.canceled() || ending.load(Ordering::Acquire) {
+        return Ok(ResultKind::Recording(Err("Voice recording discarded.")));
+    }
+    let directory = tempfile::Builder::new()
+        .prefix("voice-")
+        .tempdir_in(staging)?;
+    let path = directory.path().join("voice.ogg");
+    let output = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    let duration = match capture::encode(output, samples, || {
+        control.canceled() || ending.load(Ordering::Acquire)
+    }) {
+        Ok(duration) => duration,
+        Err(problem) => return Ok(ResultKind::Recording(Err(problem))),
+    };
+    if control.canceled() || ending.load(Ordering::Acquire) {
+        return Ok(ResultKind::Recording(Err("Voice recording discarded.")));
+    }
+    let metadata = fs::metadata(&path)?;
+    Ok(ResultKind::Recording(Ok(Inspected {
+        staged: Staged {
+            _directory: directory,
+            path,
+            size: metadata.len(),
+            modified: metadata.modified()?,
+        },
+        metadata: duration,
+        source: None,
+    })))
+}
+
+fn stage_inspected<T>(
+    staging: &Path,
+    source: &Path,
+    name: &str,
+    ticket: &AtomicBool,
+    ending: &AtomicBool,
+    inspect: impl FnOnce(&Path) -> Result<T, &'static str>,
+) -> io::Result<Result<Inspected<T>, &'static str>> {
     check_cancel(ticket, ending)?;
     let mut input = regular_source(source)?;
     let initial = input.metadata()?;
     let source_modified = initial.modified()?;
     let directory = tempfile::Builder::new()
-        .prefix("video-")
+        .prefix("media-")
         .tempdir_in(staging)?;
-    let path = directory.path().join("video.mp4");
+    let path = directory.path().join(name);
     let mut output = File::create_new(&path)?;
     let size = copy_checked(&mut input, &mut output, initial.len(), ticket, ending)?;
     let current = input.metadata()?;
@@ -424,18 +571,18 @@ fn stage_video(
         || current.len() != initial.len()
         || current.modified()? != source_modified
     {
-        return Ok(ResultKind::Video(Err(
+        return Ok(Err(
             "The selected file changed during preparation. Select it again.",
-        )));
+        ));
     }
     let staged_modified = output.metadata()?.modified()?;
     drop(output);
-    let metadata = match crate::video::inspect(&path, ticket, ending) {
+    let metadata = match inspect(&path) {
         Ok(metadata) => metadata,
-        Err(message) => return Ok(ResultKind::Video(Err(message))),
+        Err(message) => return Ok(Err(message)),
     };
     check_cancel(ticket, ending)?;
-    let video = Video {
+    let item = Inspected {
         staged: Staged {
             _directory: directory,
             path,
@@ -443,15 +590,14 @@ fn stage_video(
             modified: staged_modified,
         },
         metadata,
-        source: source.to_owned(),
-        source_modified,
+        source: Some((source.to_owned(), source_modified)),
     };
-    if !video.unchanged() {
-        return Ok(ResultKind::Video(Err(
-            "The staged video changed. Select it again.",
-        )));
+    if !item.unchanged() {
+        return Ok(Err(
+            "The selected or staged media changed. Select it again.",
+        ));
     }
-    Ok(ResultKind::Video(Ok(video)))
+    Ok(Ok(item))
 }
 
 fn save_file(

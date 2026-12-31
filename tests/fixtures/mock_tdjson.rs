@@ -244,12 +244,22 @@ pub extern "C" fn td_create_client_id() -> c_int {
     1
 }
 
+fn synthetic_qr(token: &str) {
+    event(json!({"@type":"updateAuthorizationState","authorization_state":{
+        "@type":"authorizationStateWaitOtherDeviceConfirmation",
+        "link":format!("tg://login?token={token}")
+    }}));
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
     let request: Value =
         serde_json::from_slice(unsafe { CStr::from_ptr(bytes) }.to_bytes()).unwrap();
     let mut reply = json!({"@type":"ok"});
     match request["@type"].as_str().unwrap_or("") {
+        "openChat" | "joinChat" | "viewMessages" | "sendMessage" if request["chat_id"] == -8001 => {
+            panic!("The public preview must not open, join, mark or write to the public chat.");
+        }
         "getOption" => reply = json!({"@type":"optionValueString","value":"1.8.72"}),
         "setTdlibParameters" => {
             let db = PathBuf::from(request["database_directory"].as_str().unwrap());
@@ -277,6 +287,8 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
                     .is_some_and(|name| name.starts_with(&format!("{namespace}-session-")));
                 let database_ok = if alias.is_empty() {
                     cache.parent() == Some(db.as_path())
+                        || (std::env::var_os("SYNTRAGRAM_FIXTURE_QR_REQUESTS").is_some()
+                            && db.parent() == Some(std::path::Path::new("/dev/shm")))
                 } else {
                     db.ancestors()
                         .nth(3)
@@ -329,10 +341,32 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
             event(
                 json!({"@type":"updateOption","name":"my_id","value":{"@type":"optionValueInteger","value":"1001"}}),
             );
-            auth("authorizationStateReady");
+            if std::env::var_os("SYNTRAGRAM_FIXTURE_QR_REQUESTS").is_some() {
+                auth("authorizationStateWaitPhoneNumber");
+            } else {
+                auth("authorizationStateReady");
+            }
             event(
                 json!({"@type":"updateConnectionState","state":{"@type":"connectionStateReady"}}),
             );
+        }
+        "requestQrCodeAuthentication" => {
+            assert_eq!(request["other_user_ids"], json!([]));
+            let path = std::env::var_os("SYNTRAGRAM_FIXTURE_QR_REQUESTS").expect("unexpected QR request");
+            let mut log = fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+            writeln!(log, "requested").unwrap();
+            assert!(PROFILE.lock().unwrap().is_empty());
+            assert_eq!(
+                SESSION_DB.lock().unwrap().as_ref().unwrap().parent(),
+                Some(std::path::Path::new("/dev/shm"))
+            );
+            event(json!({"@type":"ok","@extra":request["@extra"]}));
+            synthetic_qr("OFFLINE_FIXTURE_ONE_NOT_A_CREDENTIAL");
+            return;
+        }
+        "checkAuthenticationPassword" if std::env::var_os("SYNTRAGRAM_FIXTURE_QR_REQUESTS").is_some() => {
+            assert_eq!(request["password"], "synthetic fixture password");
+            auth("authorizationStateReady");
         }
         "getMe" => {
             let id = std::env::var_os("SYNTRAGRAM_FIXTURE_ACCOUNT")
@@ -408,7 +442,8 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
             assert!(matches!(topic, 1 | 10) || (media && topic == 20));
             if media {
                 event(json!({"@type":"updateChatPermissions","chat_id":CHAT+500,"permissions":{
-                    "can_send_basic_messages":true,"can_send_documents":true,"can_send_photos":topic != 10,"can_send_videos":true
+                    "can_send_basic_messages":true,"can_send_documents":true,"can_send_photos":topic != 10,"can_send_videos":true,
+                    "can_send_audios":topic == 1,"can_send_voice_notes":topic == 10
                 }}));
             }
             let mut row = message(
@@ -435,6 +470,33 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
         }
         "getScopeNotificationSettings" => {
             reply = json!({"@type":"scopeNotificationSettings","mute_for":0,"show_preview":true});
+        }
+        "searchPublicChat" if std::env::var_os("SYNTRAGRAM_FIXTURE_PUBLIC_LOOKUP").is_some() => {
+            assert_eq!(request["username"], "fixture_observatory");
+            reply = json!({"@type":"chat","id":-8001,"title":"Synthetic Observatory",
+                "type":{"@type":"chatTypeSupergroup","supergroup_id":8001,"is_channel":true},
+                "has_protected_content":false,"view_as_topics":false});
+        }
+        "getSupergroup" if request["supergroup_id"] == 8001 => {
+            reply = json!({"@type":"supergroup","id":8001,"is_channel":true,"is_forum":false,
+                "is_broadcast_group":false,"is_direct_messages_group":false,"restriction_info":null,
+                "status":{"@type":"chatMemberStatusLeft"},
+                "usernames":{"active_usernames":["Fixture_Observatory"]}});
+        }
+        "getChatHistory" if request["chat_id"] == -8001 => {
+            assert_eq!(request["from_message_id"], 0);
+            assert_eq!(request["offset"], 0);
+            assert_eq!(request["limit"], 20);
+            assert_eq!(request["only_local"], false);
+            let mut visible = message(120, "Synthetic public preview text", false);
+            visible["chat_id"] = json!(-8001);
+            visible["can_be_saved"] = json!(true);
+            let mut protected = message(119, "Protected fixture text", false);
+            protected["chat_id"] = json!(-8001);
+            protected["can_be_saved"] = json!(false);
+            let mut unrelated = message(118, "Unrelated fixture text", false);
+            unrelated["can_be_saved"] = json!(true);
+            reply = json!({"@type":"messages","messages":[visible,protected,unrelated]});
         }
         "searchChatsOnServer" => {
             if std::env::var_os("SYNTRAGRAM_FIXTURE_ACCOUNT_SEARCH").is_some()
@@ -874,6 +936,55 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
                         "video":{"width":160,"height":90,"duration":2,"video":file(283,data.len(),"",0,0)},
                         "caption":content["caption"]}))
                 }
+                "inputMessageAudio" | "inputMessageVoiceNote" => {
+                    let voice = content["@type"] == "inputMessageVoiceNote";
+                    let recorded = matches!(caption, "Recorded fixture" | "Interrupted recording");
+                    assert!(!recorded || voice);
+                    let (label, field, ext, serial) = if voice {
+                        assert_eq!(topic, 10);
+                        assert_eq!(content["self_destruct_type"], Value::Null);
+                        assert_eq!(content["voice_note"]["waveform"], "");
+                        assert_eq!(content["voice_note"]["@type"], "inputVoiceNote");
+                        let serial = match caption {
+                            "Interrupted forum voice" => 807,
+                            "Recorded fixture" => 808,
+                            "Interrupted recording" => 809,
+                            _ => 806,
+                        };
+                        (if recorded { "recording" } else { "voice" }, "voice_note", "ogg", serial)
+                    } else {
+                        assert_eq!(topic, 1);
+                        assert_eq!(content["audio"]["title"], "");
+                        assert_eq!(content["audio"]["performer"], "");
+                        assert_eq!(content["audio"]["album_cover_thumbnail"], Value::Null);
+                        assert_eq!(content["audio"]["@type"], "inputAudio");
+                        ("audio", "audio", "mp3", 805)
+                    };
+                    assert!(matches!(caption, "Synthetic audio caption" | "Synthetic voice caption" | "Interrupted forum voice" | "Recorded fixture" | "Interrupted recording"));
+                    let input = &content[field];
+                    assert_eq!(input[field]["@type"], "inputFileLocal");
+                    let path = PathBuf::from(input[field]["path"].as_str().unwrap());
+                    assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some(ext));
+                    let data = fs::read(&path).unwrap();
+                    let fixtures = PathBuf::from(std::env::var_os("SYNTRAGRAM_FIXTURE_OUTBOUND_AUDIO").unwrap());
+                    let duration = input["duration"].as_u64().unwrap();
+                    if recorded {
+                        assert_eq!(path.file_name().unwrap(), "voice.ogg");
+                        assert!(data.starts_with(b"OggS"));
+                        assert!(data.windows(8).any(|bytes| bytes == b"OpusHead"));
+                        assert_eq!(duration, 1);
+                    } else {
+                        assert_eq!(data, fs::read(fixtures.join(format!("outbound.{ext}"))).unwrap());
+                        assert!((2..=3).contains(&duration));
+                    }
+                    let file_id = if voice { 285 } else { 284 };
+                    let media = if voice {
+                        json!({"@type":"messageVoiceNote","voice_note":{"duration":duration,"voice":file(file_id,data.len(),"",0,0)},"caption":content["caption"]})
+                    } else {
+                        json!({"@type":"messageAudio","audio":{"duration":duration,"audio":file(file_id,data.len(),"",0,0)},"caption":content["caption"]})
+                    };
+                    (label, serial, file_id, data.len(), media)
+                }
                 other => panic!("unexpected forum media: {other}"),
             };
             let log = std::env::var_os("SYNTRAGRAM_FIXTURE_FORUM_MEDIA").unwrap();
@@ -893,7 +1004,7 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
             event(json!({"@type":"updateFile","file":file(file_id,bytes,"",0,bytes/2)}));
             event(json!({"@type":"updateMessageSendSucceeded","old_message_id":temp,"message":outgoing(temp+20,CHAT+500,20)}));
             event(json!({"@type":"updateMessageSendSucceeded","old_message_id":temp,"message":outgoing(temp+21,CHAT+501,topic)}));
-            if caption != "Interrupted forum video" {
+            if !matches!(caption, "Interrupted forum video" | "Interrupted forum voice" | "Interrupted recording") {
                 event(json!({"@type":"updateMessageSendSucceeded","old_message_id":temp,"message":outgoing(temp+22,CHAT+500,topic)}));
             }
             eprintln!("Offline fixture verified topic {topic} {kind}.");
@@ -1127,7 +1238,7 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
             let bytes = input.as_deref().unwrap_or(DOCUMENT);
             eprintln!("Offline fixture downloaded file {file_id}.");
             event(
-                json!({"@type":"updateFile","file":file(file_id,bytes.len(),"",bytes.len()/2,0)}),
+                json!({"@type":"updateFile","file":file(file_id,bytes.len(),"",bytes.len().div_ceil(2),0)}),
             );
             if file_id == 82 || (file_id == 98 && std::env::var_os("SYNTRAGRAM_SMOKE_AUDIO").is_none()) {
                 *HELD_DOWNLOAD.lock().unwrap() = Some(request["@extra"].clone());
@@ -1210,6 +1321,11 @@ pub extern "C" fn td_receive(timeout: f64) -> *const c_char {
         && fs::remove_file(path).is_ok()
     {
         match trigger.as_str() {
+            "qr-replacement" => synthetic_qr("OFFLINE_FIXTURE_TWO_NOT_A_CREDENTIAL"),
+            "qr-old" => synthetic_qr("OFFLINE_FIXTURE_ONE_NOT_A_CREDENTIAL"),
+            "qr-invalid" => synthetic_qr("synthetic&invalid"),
+            "qr-new" => synthetic_qr("OFFLINE_FIXTURE_THREE_NOT_A_CREDENTIAL"),
+            "qr-password" => auth("authorizationStateWaitPassword"),
             "deliver" => {
                 if let Some(delivered) = HELD_TEXT.lock().unwrap().take() {
                     event(delivered);

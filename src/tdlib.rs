@@ -1,5 +1,5 @@
 use crate::{
-    drafts, live, notifications, profiles,
+    drafts, live, notifications, profiles, qr_login,
     setup::{self, Credentials, Network, RuntimeIssue},
     transfer,
 };
@@ -212,6 +212,8 @@ pub struct View {
     pub busy: bool,
     pub restart_required: bool,
     pub live: Arc<live::View>,
+    pub qr: Option<Arc<qr_login::Frame>>,
+    pub qr_available: bool,
 }
 
 impl Default for View {
@@ -223,12 +225,15 @@ impl Default for View {
             busy: true,
             restart_required: false,
             live: Arc::default(),
+            qr: None,
+            qr_available: false,
         }
     }
 }
 
 pub enum Command {
     Credential { state: Auth, input: String },
+    RequestQr(u64),
     Logout,
     Live(live::Action),
 }
@@ -238,6 +243,7 @@ struct Mailbox {
     filter: Mutex<Option<(u64, String)>>,
     drafts: Mutex<DraftInbox>,
     audio_privacy: Arc<crate::playback::Privacy>,
+    recording_focus: Arc<crate::recording::Focus>,
 }
 
 #[derive(Default)]
@@ -350,7 +356,19 @@ impl Worker {
         self.mailbox.audio_privacy.streamer(enabled);
     }
 
+    pub fn request_qr(&self) -> bool {
+        let stamp = self.mailbox.audio_privacy.stamp();
+        stamp & 1 == 0
+            && !self.cancel.load(Ordering::Acquire)
+            && self.send(Command::RequestQr(stamp))
+    }
+
+    pub fn recording_focus(&self, focused: bool) {
+        self.mailbox.recording_focus.set(focused);
+    }
+
     pub fn disconnect(&self) {
+        self.recording_focus(false);
         self.cancel.store(true, Ordering::Release);
     }
 
@@ -401,8 +419,13 @@ fn run(
     for path in [&files, &staging] {
         std::fs::create_dir(path).map_err(|_| "Could not prepare the private file cache.")?;
     }
+    let qr_database = if matches!(startup, profiles::Startup::TemporaryQr) {
+        Some(qr_login::memory_database()?)
+    } else {
+        None
+    };
     let (profile, mut database_key, mut journal) = match startup {
-        profiles::Startup::Temporary => {
+        profiles::Startup::Temporary | profiles::Startup::TemporaryQr => {
             let mut key = [0u8; 32];
             getrandom::fill(&mut key)
                 .map_err(|_| "Could not generate an ephemeral session key.")?;
@@ -427,6 +450,7 @@ fn run(
     let database = profile
         .as_ref()
         .map(|profile| profile.database.as_path())
+        .or_else(|| qr_database.as_ref().map(tempfile::TempDir::path))
         .unwrap_or(directory.path());
     let database_path = database
         .to_str()
@@ -440,11 +464,13 @@ fn run(
     let mut params_sent = false;
     let mut state = View {
         status: "Starting the verified TDLib session…",
+        qr_available: qr_database.is_some(),
         ..View::default()
     };
     publish(state.clone());
     let mut live_state = live::Live::with_transfer(transfer);
     live_state.audio_privacy(mailbox.audio_privacy.clone());
+    live_state.set_recording_focus(mailbox.recording_focus.clone());
     let mut notification_policy = notifications::Policy::default();
     let mut logout_deadline = None;
     let mut publish_live_after = Instant::now();
@@ -452,11 +478,20 @@ fn run(
     let mut identity_ticket = None;
     let mut serial = 0u64;
     let mut pending = None::<(u64, Instant)>;
+    let mut qr = qr_login::Session::default();
+    let mut qr_ticket = None;
     let mut startup_deadline = Instant::now() + Duration::from_secs(8);
     let mut cooldown = None;
     let mut deadline = None;
     let result = loop {
         let now = Instant::now();
+        if let Some(status) = qr.tick(now) {
+            state.qr = None;
+            if state.auth == Auth::Qr {
+                state.status = status;
+                publish(state.clone());
+            }
+        }
         if state.auth == Auth::Ready && deadline.is_none() {
             live_state.record_drafts(mailbox.take_drafts(false));
             if now >= flush_drafts_after {
@@ -465,6 +500,14 @@ fn run(
             }
         }
         if cancel.load(Ordering::Acquire) && deadline.is_none() {
+            qr.clear();
+            if state.auth == Auth::Qr || qr_ticket.is_some() {
+                state.qr = None;
+                state.auth = Auth::Closing;
+                state.busy = true;
+                state.status = "Closing QR sign-in…";
+                publish(state.clone());
+            }
             live_state.stop_audio();
             live_state.cancel_download(&mut |body| send_request(&client, &mut serial, body));
             mailbox.flush_drafts(&mut live_state, true);
@@ -507,7 +550,7 @@ fn run(
                     "TDLib did not start an authorization session. Check the runtime and try again.",
                 );
             }
-            if let Some((_, end)) = pending
+            if let Some((ticket, end)) = pending
                 && now >= end
             {
                 if state.auth == Auth::Parameters {
@@ -517,7 +560,14 @@ fn run(
                 }
                 pending = None;
                 state.busy = false;
-                state.status = "Request timed out. Check the connection and try again.";
+                state.status = if qr_ticket == Some(ticket) {
+                    qr.clear();
+                    qr_ticket = None;
+                    state.auth = Auth::Qr;
+                    "The QR request timed out. Disconnect and reopen the session to retry."
+                } else {
+                    "Request timed out. Check the connection and try again."
+                };
                 publish(state.clone());
             }
             if cooldown.is_some_and(|end| now >= end) {
@@ -560,6 +610,31 @@ fn run(
                 && let Ok(command) = rx.try_recv()
             {
                 match command {
+                    Command::RequestQr(stamp) => {
+                        if state.auth == Auth::Phone
+                            && state.qr_available
+                            && qr_login::memory_available(database)
+                            && qr.begin(mailbox.audio_privacy.clone(), stamp)
+                        {
+                            let ticket = send_request(
+                                &client,
+                                &mut serial,
+                                json!({"@type":"requestQrCodeAuthentication","other_user_ids":[]}),
+                            );
+                            qr_ticket = Some(ticket);
+                            pending = Some((ticket, now + Duration::from_secs(45)));
+                            state.busy = true;
+                            state.status = "Waiting for Telegram to create a QR code…";
+                        } else {
+                            state.status =
+                                if !state.qr_available || !qr_login::memory_available(database) {
+                                    qr_login::RAM_REQUIRED
+                                } else {
+                                    "QR sign-in needs the phone entry step and Streamer mode off."
+                                };
+                        }
+                        publish(state.clone());
+                    }
                     Command::Live(action) => {
                         if state.auth == Auth::Ready {
                             if matches!(
@@ -691,6 +766,39 @@ fn run(
         match event["@type"].as_str() {
             Some("updateAuthorizationState") => {
                 if let Some(auth) = Auth::from_update(&event["authorization_state"]) {
+                    if (deadline.is_some() || cancel.load(Ordering::Acquire))
+                        && !matches!(auth, Auth::Closing | Auth::Closed)
+                    {
+                        continue;
+                    }
+                    // A QR state after phone/code/password or Ready can be late.
+                    // Only a requested transition or a session already in that
+                    // state may continue. A restored session never reveals a code.
+                    let can_enter_qr = identity_ticket.is_none()
+                        && (matches!(state.auth, Auth::Starting | Auth::Parameters | Auth::Qr)
+                            || (state.auth == Auth::Phone && qr_ticket.is_some()));
+                    if auth == Auth::Qr && !can_enter_qr {
+                        continue;
+                    }
+                    let qr_status = if auth == Auth::Qr {
+                        if !state.qr_available || !qr_login::memory_available(database) {
+                            qr.clear();
+                        }
+                        let status = qr.update(
+                            event["authorization_state"]["link"].as_str(),
+                            Instant::now(),
+                        );
+                        state.qr = qr.frame();
+                        qr_ticket = None;
+                        Some(status)
+                    } else {
+                        if state.auth == Auth::Qr || auth != Auth::Phone {
+                            qr.clear();
+                            state.qr = None;
+                            qr_ticket = None;
+                        }
+                        None
+                    };
                     if deadline.is_none() && auth == Auth::Ready && journal.is_some() {
                         if identity_ticket.is_none() {
                             identity_ticket =
@@ -739,7 +847,7 @@ fn run(
                     state.status = if logout_deadline.is_some() && auth == Auth::Ready {
                         "Waiting for Telegram to confirm logout…"
                     } else {
-                        instruction(auth)
+                        qr_status.unwrap_or_else(|| instruction(auth))
                     };
                     publish(state.clone());
                 }
@@ -765,6 +873,16 @@ fn run(
                 }
             }
             _ if event["@extra"].as_u64() == pending.map(|(id, _)| id) && pending.is_some() => {
+                let failed_qr = qr_ticket.is_some() && event["@extra"].as_u64() == qr_ticket;
+                if failed_qr && event["@type"] == "ok" {
+                    // The acknowledgement may precede the QR authorization state.
+                    continue;
+                }
+                if failed_qr {
+                    qr.clear();
+                    state.qr = None;
+                    qr_ticket = None;
+                }
                 pending = None;
                 let code = event["code"].as_i64();
                 if logout_deadline.is_some() {
@@ -791,6 +909,9 @@ fn run(
                 state.status = match code {
                     Some(429) => {
                         "Telegram limited requests. Wait at least 30 seconds before retrying."
+                    }
+                    Some(_) if failed_qr => {
+                        "Telegram rejected QR sign-in. Try again or use a phone number."
                     }
                     Some(_) => {
                         "Telegram rejected this request. Check the current step and try again."
@@ -827,6 +948,9 @@ fn run(
         std::mem::forget(live_state);
         std::mem::forget(profile);
         let _ = directory.keep();
+        if let Some(directory) = qr_database {
+            let _ = directory.keep();
+        }
     }
     result
 }
@@ -834,6 +958,7 @@ fn run(
 fn instruction(auth: Auth) -> &'static str {
     match auth {
         Auth::Starting | Auth::Parameters => "Initializing the Telegram session…",
+        Auth::Qr => qr_login::HIDDEN,
         Auth::Phone => "Enter the phone number for your existing account, including country code.",
         Auth::Code => "Enter the authentication code Telegram sent you.",
         Auth::Password => "Enter your Telegram two-step verification password.",
@@ -855,6 +980,143 @@ fn send_request(client: &LibraryClient, serial: &mut u64, body: Value) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run tests/fixtures/release-smoke.sh with SYNTRAGRAM_SMOKE_QR=1"]
+    fn release_fixture_qr_login() {
+        let runtime = std::env::var("SYNTRAGRAM_SMOKE_LIBRARY").unwrap();
+        let log =
+            std::path::PathBuf::from(std::env::var_os("SYNTRAGRAM_FIXTURE_QR_REQUESTS").unwrap());
+        let gate =
+            std::path::PathBuf::from(std::env::var_os("SYNTRAGRAM_FIXTURE_RELEASE_GATE").unwrap());
+        let trigger = |name: &str| {
+            use std::io::Write;
+            let mut signal = tempfile::NamedTempFile::new_in(gate.parent().unwrap()).unwrap();
+            signal.write_all(name.as_bytes()).unwrap();
+            signal.persist(&gate).unwrap();
+        };
+        let count = || {
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let (tx, rx) = mpsc::channel();
+        let start = |startup| {
+            let tx = tx.clone();
+            Worker::start(
+                Network::Test,
+                startup,
+                runtime.clone(),
+                notifications::Dispatcher::new(),
+                move |view| {
+                    let _ = tx.send(view);
+                },
+            )
+            .unwrap()
+        };
+        let until = |check: &dyn Fn(&View) -> bool| {
+            let end = Instant::now() + Duration::from_secs(8);
+            loop {
+                let view = rx
+                    .recv_timeout(end.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                if check(&view) {
+                    break view;
+                }
+                assert_ne!(view.auth, Auth::Closed, "early close: {}", view.status);
+            }
+        };
+
+        let worker = start(profiles::Startup::TemporaryQr);
+        let initial = until(&|view| view.auth == Auth::Phone && !view.busy);
+        assert!(initial.qr_available);
+        assert!(initial.qr.is_none());
+        assert_eq!(count(), 0);
+        worker.set_streamer(true);
+        assert!(!worker.request_qr());
+        worker.set_streamer(false);
+        assert!(worker.request_qr());
+        let first = until(&|view| view.auth == Auth::Qr && view.qr.is_some())
+            .qr
+            .unwrap();
+        assert_eq!(count(), 1);
+        trigger("qr-replacement");
+        let rotated = until(&|view| {
+            view.qr
+                .as_ref()
+                .is_some_and(|frame| !Arc::ptr_eq(frame, &first))
+        })
+        .qr
+        .unwrap();
+        assert!(!first.visible(Instant::now()));
+        trigger("qr-old");
+        let replay = until(&|view| view.auth == Auth::Qr).qr.unwrap();
+        assert!(Arc::ptr_eq(&rotated, &replay));
+        trigger("qr-invalid");
+        let invalid = until(&|view| view.status.contains("unsupported QR link"));
+        assert!(invalid.qr.is_none());
+        assert!(!rotated.visible(Instant::now()));
+        trigger("qr-new");
+        let fresh = until(&|view| view.qr.is_some()).qr.unwrap();
+
+        worker.set_streamer(true);
+        assert!(!fresh.visible(Instant::now()));
+        until(&|view| {
+            view.auth == Auth::Qr && view.qr.is_none() && view.status == qr_login::HIDDEN
+        });
+        worker.set_streamer(false);
+        trigger("qr-replacement");
+        assert!(until(&|view| view.auth == Auth::Qr).qr.is_none());
+        assert_eq!(count(), 1);
+        trigger("qr-password");
+        assert!(until(&|view| view.auth == Auth::Password).qr.is_none());
+        trigger("qr-old");
+        assert!(worker.send(Command::Credential {
+            state: Auth::Password,
+            input: "synthetic fixture password".into()
+        }));
+        assert!(until(&|view| view.auth == Auth::Ready).qr.is_none());
+        worker.disconnect();
+        until(&|view| view.auth == Auth::Closed);
+        drop(worker);
+
+        let worker = start(profiles::Startup::TemporaryQr);
+        assert!(
+            until(&|view| view.auth == Auth::Phone && !view.busy)
+                .qr
+                .is_none()
+        );
+        assert_eq!(count(), 1);
+        assert!(worker.request_qr());
+        let frame = until(&|view| view.auth == Auth::Qr && view.qr.is_some())
+            .qr
+            .unwrap();
+        worker.disconnect();
+        trigger("qr-old");
+        assert!(until(&|view| view.auth == Auth::Closed).qr.is_none());
+        assert!(!frame.visible(Instant::now()));
+        assert_eq!(count(), 2);
+        drop(worker);
+
+        let worker = start(profiles::Startup::Profile {
+            alias: "offline-qr-profile".into(),
+            key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            mode: profiles::Mode::Create,
+        });
+        let profile = until(&|view| view.auth == Auth::Phone && !view.busy);
+        assert!(!profile.qr_available);
+        assert!(worker.send(Command::RequestQr(0)));
+        assert!(
+            until(&|view| view.status == qr_login::RAM_REQUIRED)
+                .qr
+                .is_none()
+        );
+        assert_eq!(count(), 2);
+        worker.disconnect();
+        until(&|view| view.auth == Auth::Closed);
+    }
 
     #[test]
     #[ignore = "run tests/fixtures/release-smoke.sh to compile the offline ABI fixture"]
@@ -924,6 +1186,55 @@ mod tests {
         until_view(&|view| !view.live.chats_busy && view.live.chats.rows.len() >= 4);
         action(Action::Open(CHAT));
         until_view(&|view| !view.live.history_busy && view.live.messages.len() >= 4);
+
+        if std::env::var_os("SYNTRAGRAM_FIXTURE_PUBLIC_LOOKUP").is_some() {
+            use crate::public_search::Action as Public;
+            assert!(worker.record_draft(CHAT, "Unsent synthetic original draft"));
+            action(Action::PublicSearch(Public::Open));
+            until_view(&|view| view.live.public_search.open());
+            action(Action::PublicSearch(Public::Lookup {
+                revision: 8,
+                input: "@Fixture_Observatory".into(),
+            }));
+            let result = until_view(&|view| !view.live.public_search.handle.is_empty());
+            assert_eq!(result.live.public_search.handle, "@fixture_observatory");
+            assert_eq!(result.live.public_search.title, "Synthetic Observatory");
+            assert_eq!(result.live.public_search.chat_type, "Public channel");
+            assert!(result.live.public_search.history.is_none());
+            assert_eq!(result.live.active.as_ref().unwrap().id, CHAT);
+            action(Action::PublicSearch(Public::Preview(8)));
+            let preview = until_view(&|view| view.live.public_search.history.is_some());
+            assert_eq!(
+                preview
+                    .live
+                    .public_search
+                    .history
+                    .as_deref()
+                    .unwrap()
+                    .as_slice(),
+                ["Synthetic public preview text"]
+            );
+            assert_eq!(preview.live.active.as_ref().unwrap().id, CHAT);
+            assert_eq!(
+                preview.live.initial_history_epoch,
+                result.live.initial_history_epoch
+            );
+            let before_streamer = preview.live.public_search.clone();
+            worker.set_streamer(true);
+            let after = until_view(&|view| {
+                !view.live.public_search.open()
+                    && view
+                        .live
+                        .drafts
+                        .saved
+                        .as_ref()
+                        .and_then(|drafts| drafts.get(&CHAT.into()))
+                        .is_some_and(|text| text == "Unsent synthetic original draft")
+            });
+            worker.set_streamer(false);
+            assert!(!before_streamer.open());
+            assert_eq!(after.live.active.as_ref().unwrap().id, CHAT);
+        }
 
         action(Action::ShowContacts(true));
         let initial = until_view(&|view| view.live.contacts.open);
@@ -1059,6 +1370,8 @@ mod tests {
 
         let video_fixtures =
             std::env::var_os("SYNTRAGRAM_FIXTURE_VIDEO").map(std::path::PathBuf::from);
+        let exercise_video_player = cfg!(target_os = "linux")
+            && std::env::var_os("SYNTRAGRAM_SMOKE_VIDEO_PLAYBACK").is_some();
         let video_output = tempfile::tempdir().unwrap();
         let select_video = |key: crate::transfer::MediaKey| {
             action(Action::Target(
@@ -1087,11 +1400,34 @@ mod tests {
                 key: main,
                 path: path.clone(),
             });
-            until_view(&|view| view.live.transfer.label.starts_with("Saved the file"));
+            let saved_view =
+                until_view(&|view| view.live.transfer.label.starts_with("Saved the file"));
             assert_eq!(
                 std::fs::read(&path).unwrap(),
                 std::fs::read(source.join("video.mp4")).unwrap()
             );
+            if exercise_video_player {
+                assert_eq!(saved_view.live.transfer.saved_video, Some(main));
+                assert!(!saved_view.live.transfer.video_playback.active);
+                action(Action::PlayVideo(crate::transfer::MediaKey {
+                    file: 999,
+                    ..main
+                }));
+                action(Action::PlayVideo(main));
+                let playing = until_view(&|view| view.live.transfer.video_playback.started);
+                assert!(playing.live.transfer.video_playback.active);
+                worker.set_streamer(true);
+                until_view(&|view| {
+                    !view.live.transfer.video_allowed && !view.live.transfer.video_playback.active
+                });
+                action(Action::PlayVideo(main));
+                action(Action::Target(CHAT.into(), 0));
+                let blocked = until_view(&|view| view.live.selected == 0);
+                assert!(!blocked.live.transfer.video_playback.started);
+                worker.set_streamer(false);
+                let restored = until_view(&|view| view.live.transfer.video_allowed);
+                assert!(!restored.live.transfer.video_playback.active);
+            }
             let held = video(63, 103);
             let canceled = video_output.path().join("canceled.mp4");
             select_video(held);
@@ -1109,8 +1445,11 @@ mod tests {
                 path: stale.clone(),
             });
             until_view(&|view| view.live.transfer.percent == 50);
-            select_video(main);
-            until_view(&|view| view.live.transfer.label.contains("Download canceled"));
+            action(Action::Target(main.chat.into(), main.message));
+            until_view(&|view| {
+                view.live.selected == main.message
+                    && view.live.transfer.label.contains("Download canceled")
+            });
             assert!(!stale.exists());
             for key in [video(64, 104), video(65, 105)] {
                 let selected = select_video(key);
@@ -1178,9 +1517,19 @@ mod tests {
                 std::fs::read(&path).unwrap(),
                 std::fs::read(source.join("note.mp4")).unwrap()
             );
+            if exercise_video_player {
+                action(Action::PlayVideo(crate::transfer::MediaKey {
+                    topic: Some(10),
+                    ..note
+                }));
+                action(Action::PlayVideo(note));
+                let playing = until_view(&|view| view.live.transfer.video_playback.started);
+                assert!(playing.live.transfer.video_playback.active);
+            }
         }
         action(Action::ForumTopics(forum));
-        until_view(&|view| view.live.forum.topic.is_none());
+        let topics = until_view(&|view| view.live.forum.topic.is_none());
+        assert!(!topics.live.transfer.video_playback.active);
         action(Action::ForumSelect(forum, 10));
         let design =
             until_view(&|view| view.live.forum.topic == Some(10) && !view.live.history_busy);
@@ -1816,6 +2165,7 @@ mod tests {
     #[ignore = "run tests/fixtures/release-smoke.sh with SYNTRAGRAM_SMOKE_FORUM_MEDIA=1"]
     fn release_fixture_forum_attachments() {
         use crate::{drafts::Destination, live::Action};
+        use syntragram_core::live::AudioKind;
         const CHAT: i64 = 6_800_123_800;
         let general = Destination {
             chat: CHAT,
@@ -1837,6 +2187,10 @@ mod tests {
         let document = files.path().join("forum.txt");
         let photo = files.path().join("forum.png");
         let video = files.path().join("forum.mp4");
+        let audio_fixtures =
+            std::env::var_os("SYNTRAGRAM_FIXTURE_OUTBOUND_AUDIO").map(std::path::PathBuf::from);
+        let recording_fixture =
+            std::env::var_os("SYNTRAGRAM_FIXTURE_RECORDING").map(std::path::PathBuf::from);
         let video_fixture = std::env::var_os("SYNTRAGRAM_FIXTURE_OUTBOUND_VIDEO").unwrap();
         std::fs::write(&document, b"Synthetic forum document").unwrap();
         image::RgbImage::new(16, 16).save(&photo).unwrap();
@@ -2027,7 +2381,207 @@ mod tests {
         until(&|v| v.live.transfer.label == "Video sent. Telegram confirmed delivery.");
         assert!(worker.record_draft(general, "General draft"));
         assert!(worker.record_draft(design, "Design draft"));
-        confirm_video(prepare_video(), "Interrupted forum video");
+        if let Some(fixtures) = &audio_fixtures {
+            let track = files.path().join("stereo.mp3");
+            let voice = files.path().join("mono.opus");
+            std::fs::copy(fixtures.join("outbound.mp3"), &track).unwrap();
+            std::fs::copy(fixtures.join("outbound.ogg"), &voice).unwrap();
+            let review = |destination, kind, path: &std::path::Path| {
+                act(
+                    &worker,
+                    Action::PrepareAudio {
+                        destination,
+                        kind,
+                        path: path.to_owned(),
+                    },
+                );
+            };
+            let preview = || {
+                until(&|v| v.live.transfer.outgoing_audio.is_some())
+                    .live
+                    .transfer
+                    .outgoing_audio
+                    .unwrap()
+            };
+            let confirm = |destination, kind, token, caption: &str| {
+                act(
+                    &worker,
+                    Action::ConfirmAudio {
+                        destination,
+                        kind,
+                        token,
+                        caption: caption.into(),
+                    },
+                );
+            };
+            let view = select(&worker, 20);
+            assert!(!view.live.can_send_audio && !view.live.can_send_voice);
+            review(closed, AudioKind::Voice, &voice);
+            until(&|v| v.live.notice.contains("cannot receive"));
+
+            let view = select(&worker, 1);
+            assert!(view.live.can_send_audio && !view.live.can_send_voice);
+            review(general, AudioKind::Voice, &voice);
+            until(&|v| v.live.notice.contains("cannot receive"));
+            let wrong = files.path().join("wrong.mp3");
+            std::fs::copy(&voice, &wrong).unwrap();
+            review(general, AudioKind::Track, &wrong);
+            until(&|v| v.live.transfer.label.contains("supported MP3"));
+
+            review(general, AudioKind::Track, &track);
+            let old = preview();
+            act(&worker, Action::CancelTransfer);
+            until(&|v| v.live.transfer.label == "Audio attachment canceled.");
+            confirm(general, AudioKind::Track, old.token, "");
+            review(general, AudioKind::Track, &track);
+            let prepared = preview();
+            std::fs::write(&track, b"changed since review").unwrap();
+            confirm(general, AudioKind::Track, prepared.token, "");
+            until(&|v| v.live.transfer.label.contains("audio changed"));
+            assert_eq!(transcript(), "1 document\n1 photo\n10 video\n");
+            std::fs::copy(fixtures.join("outbound.mp3"), &track).unwrap();
+
+            review(general, AudioKind::Track, &track);
+            let prepared = preview();
+            assert_eq!(prepared.destination, general);
+            assert_eq!(prepared.kind, AudioKind::Track);
+            confirm(design, AudioKind::Track, prepared.token, "wrong topic");
+            until(&|v| v.live.notice.contains("cannot receive"));
+            confirm(
+                general,
+                AudioKind::Track,
+                prepared.token,
+                "Synthetic audio caption",
+            );
+            until(&|v| v.live.transfer.label == "Audio sent. Telegram confirmed delivery.");
+
+            let view = select(&worker, 10);
+            assert!(!view.live.can_send_audio && view.live.can_send_voice);
+            review(design, AudioKind::Voice, &voice);
+            let prepared = preview();
+            let view = select(&worker, 1);
+            assert!(view.live.transfer.outgoing_audio.is_none());
+            select(&worker, 10);
+            confirm(design, AudioKind::Voice, prepared.token, "stale voice note");
+            review(design, AudioKind::Voice, &voice);
+            let prepared = preview();
+            assert_eq!(prepared.destination, design);
+            assert_eq!(prepared.kind, AudioKind::Voice);
+            confirm(
+                design,
+                AudioKind::Voice,
+                prepared.token,
+                "Synthetic voice caption",
+            );
+            until(&|v| v.live.transfer.label == "Voice note sent. Telegram confirmed delivery.");
+
+            if let Some(recording_fixture) = &recording_fixture {
+                let start_capture = || {
+                    act(&worker, Action::RecordVoice(design));
+                    until(&|v| {
+                        v.live
+                            .transfer
+                            .recording
+                            .is_some_and(|view| view.started && view.seconds == 1)
+                    });
+                };
+                let discarded = || {
+                    until(&|v| {
+                        v.live.transfer.recording.is_none()
+                            && v.live.transfer.label == "Voice recording discarded."
+                    });
+                };
+                let stop = || act(&worker, Action::StopVoiceRecording(design));
+
+                act(&worker, Action::RecordVoice(design));
+                until(&|v| v.live.notice.contains("focused Linux window"));
+                worker.recording_focus(true);
+                worker.set_streamer(true);
+                act(&worker, Action::RecordVoice(design));
+                let blocked = until(&|v| v.live.notice.contains("Streamer mode off"));
+                assert!(blocked.live.transfer.recording.is_none());
+                worker.set_streamer(false);
+
+                select(&worker, 20);
+                act(&worker, Action::RecordVoice(closed));
+                until(&|v| v.live.notice.contains("unavailable for this recipient"));
+                select(&worker, 1);
+                act(&worker, Action::RecordVoice(general));
+                until(&|v| v.live.notice.contains("unavailable for this recipient"));
+                select(&worker, 10);
+
+                std::fs::write(recording_fixture, "denied").unwrap();
+                act(&worker, Action::RecordVoice(design));
+                until(&|v| v.live.transfer.label.contains("default microphone"));
+                std::fs::write(recording_fixture, "silence").unwrap();
+                start_capture();
+                act(&worker, Action::CancelTransfer);
+                discarded();
+                start_capture();
+                let view = select(&worker, 1);
+                if view.live.transfer.recording.is_some() {
+                    discarded();
+                }
+                assert!(view.live.transfer.outgoing_audio.is_none());
+                select(&worker, 10);
+                start_capture();
+                worker.recording_focus(false);
+                worker.recording_focus(true);
+                discarded();
+
+                start_capture();
+                stop();
+                let invalidated = preview();
+                worker.set_streamer(true);
+                worker.set_streamer(false);
+                confirm(
+                    design,
+                    AudioKind::Voice,
+                    invalidated.token,
+                    "stale recording",
+                );
+                discarded();
+                assert_eq!(
+                    transcript(),
+                    "1 document\n1 photo\n10 video\n1 audio\n10 voice\n"
+                );
+
+                start_capture();
+                stop();
+                let recording = preview();
+                assert_eq!(recording.destination, design);
+                assert_eq!(recording.duration, 1);
+                assert_eq!(transcript().lines().count(), 5);
+                confirm(
+                    design,
+                    AudioKind::Voice,
+                    recording.token,
+                    "Recorded fixture",
+                );
+                until(&|v| {
+                    v.live.transfer.label == "Voice note sent. Telegram confirmed delivery."
+                });
+
+                start_capture();
+                stop();
+                confirm(
+                    design,
+                    AudioKind::Voice,
+                    preview().token,
+                    "Interrupted recording",
+                );
+            } else {
+                review(design, AudioKind::Voice, &voice);
+                confirm(
+                    design,
+                    AudioKind::Voice,
+                    preview().token,
+                    "Interrupted forum voice",
+                );
+            }
+        } else {
+            confirm_video(prepare_video(), "Interrupted forum video");
+        }
         until(&|v| v.live.transfer.busy && (1..100).contains(&v.live.transfer.percent));
         let view = select(&worker, 1);
         assert!(view.live.transfer.busy);
@@ -2066,7 +2620,14 @@ mod tests {
             },
         );
         until(&|v| v.live.write_status == "Previous attachment review completed.");
-        assert_eq!(transcript(), "1 document\n1 photo\n10 video\n10 video\n");
+        let expected = if recording_fixture.is_some() {
+            "1 document\n1 photo\n10 video\n1 audio\n10 voice\n10 recording\n10 recording\n"
+        } else if audio_fixtures.is_some() {
+            "1 document\n1 photo\n10 video\n1 audio\n10 voice\n10 voice\n"
+        } else {
+            "1 document\n1 photo\n10 video\n10 video\n"
+        };
+        assert_eq!(transcript(), expected);
         worker.disconnect();
         until(&|v| v.auth == Auth::Closed);
     }

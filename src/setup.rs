@@ -42,7 +42,9 @@ pub enum RuntimeIssue {
     MissingFile,
     Inaccessible,
     NotFile,
+    #[cfg(target_os = "linux")]
     UnsafeBundle,
+    #[cfg(target_os = "linux")]
     UnsafeSearchPath,
     Load,
     Interface,
@@ -64,9 +66,11 @@ impl RuntimeIssue {
                 "Syntragram could not access the TDLib file. Check that your user can read it."
             }
             Self::NotFile => "The TDLib path must point to a library file, not a directory.",
+            #[cfg(target_os = "linux")]
             Self::UnsafeBundle => {
                 "The bundled TDLib path is unsafe. Extract the complete kit to a directory you control."
             }
+            #[cfg(target_os = "linux")]
             Self::UnsafeSearchPath => {
                 "Remove relative or empty entries from LD_LIBRARY_PATH before using bundled TDLib."
             }

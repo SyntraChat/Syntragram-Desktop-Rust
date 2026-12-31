@@ -1,6 +1,6 @@
 use crate::{
-    account_search, composer, contacts, drafts, forum, forwarding, pins, reactions, search,
-    transfer,
+    account_search, composer, contacts, drafts, forum, forwarding, pins, public_search, reactions,
+    search, transfer,
 };
 use serde_json::{Value, json};
 use std::{
@@ -10,9 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 use syntragram_core::live::{
-    CHAT_LIMIT, CHAT_ROWS_PER_PAGE, Catalog, CatalogPage, Chat, ForwardKind, HISTORY_LIMIT,
-    HISTORY_PAGE, History, List, Message, NotificationChange, NotificationSettings, Rights, id,
-    kind, limited, text_content, unread,
+    AudioKind, CHAT_LIMIT, CHAT_ROWS_PER_PAGE, Catalog, CatalogPage, Chat, ForwardKind,
+    HISTORY_LIMIT, HISTORY_PAGE, History, List, Message, NotificationChange, NotificationSettings,
+    Rights, id, kind, limited, text_content, unread,
 };
 
 use drafts::Destination;
@@ -36,6 +36,7 @@ pub enum Action {
         query: String,
     },
     CloseAccountSearch,
+    PublicSearch(public_search::Action),
     ShowContacts(bool),
     FindContacts(String),
     OpenContact {
@@ -100,6 +101,17 @@ pub enum Action {
         destination: Destination,
         path: PathBuf,
     },
+    PrepareAudio {
+        destination: Destination,
+        kind: AudioKind,
+        path: PathBuf,
+    },
+    ConfirmAudio {
+        destination: Destination,
+        kind: AudioKind,
+        token: u64,
+        caption: String,
+    },
     ConfirmVideo {
         destination: Destination,
         token: u64,
@@ -122,6 +134,10 @@ pub enum Action {
     ViewImage(i64, i64),
     Audio(transfer::MediaKey, bool),
     StopAudio,
+    RecordVoice(Destination),
+    StopVoiceRecording(Destination),
+    PlayVideo(transfer::MediaKey),
+    StopVideo,
     CloseImage,
     CancelTransfer,
 }
@@ -170,6 +186,7 @@ pub struct View {
     pub catalog_revision: u64,
     pub catalog_filtering: bool,
     pub account_search: account_search::View,
+    pub public_search: public_search::View,
     pub contacts: contacts::View,
     pub forum: ForumView,
     pub active: Option<Chat>,
@@ -194,6 +211,8 @@ pub struct View {
     pub can_attach: bool,
     pub can_send_photo: bool,
     pub can_send_video: bool,
+    pub can_send_audio: bool,
+    pub can_send_voice: bool,
     pub chat_controls_busy: bool,
     pub search: search::View,
 }
@@ -217,6 +236,7 @@ enum Request {
     ChatControl(i64),
     AccountQuery(u64),
     AccountChat(u64, i64),
+    Public(public_search::Request),
     Contacts(contacts::Request),
     RecoveryChat(u64, i64),
     RecoveryTopic {
@@ -259,6 +279,7 @@ pub struct Live {
     catalog_query: String,
     catalog_revision: u64,
     account_search: account_search::Search,
+    public_search: public_search::Search,
     contacts: contacts::Picker,
     users: BTreeMap<i64, UserSummary>,
     history: History,
@@ -371,15 +392,26 @@ impl Live {
     }
 
     pub fn audio_privacy(&mut self, privacy: Arc<crate::playback::Privacy>) {
+        self.public_search.set_privacy(privacy.clone());
         self.transfer.audio_privacy(privacy);
     }
 
+    pub fn set_recording_focus(&mut self, focus: Arc<crate::recording::Focus>) {
+        self.transfer.set_recording_focus(focus);
+    }
+
     pub fn stop_audio(&mut self) {
+        self.public_search.close();
+        self.transfer.discard_recording();
         self.transfer.stop_audio(true);
+        self.transfer.stop_video(true);
     }
 
     pub fn stop_audio_for_disconnect(&mut self) {
+        self.public_search.close();
+        self.transfer.discard_recording();
         self.transfer.stop_audio(false);
+        self.transfer.stop_video(false);
     }
 
     fn audio_allowed(&self, key: transfer::MediaKey) -> bool {
@@ -392,6 +424,15 @@ impl Live {
             })
     }
 
+    fn video_allowed(&self, key: transfer::MediaKey) -> bool {
+        self.download_attachment(key).is_some_and(|attachment| {
+            matches!(
+                attachment.kind,
+                syntragram_core::live::AttachmentKind::Video(_)
+            )
+        })
+    }
+
     pub fn poll_files(&mut self, send: &mut impl FnMut(Value) -> u64) {
         self.revalidate_download(send);
         let image = self.image_key();
@@ -399,10 +440,17 @@ impl Live {
             drafts::Media::Document,
             drafts::Media::Photo,
             drafts::Media::Video,
+            drafts::Media::Audio,
+            drafts::Media::Voice,
         ]
         .map(|media| self.media_target(media));
         self.transfer.poll(allowed, image, send);
         self.reconcile_upload();
+        let selected_video = self
+            .transfer
+            .saved_video_key()
+            .filter(|key| self.video_allowed(*key));
+        self.transfer.poll_video(selected_video);
         let saved_audio = self.transfer.saved_audio_key();
         let verified = saved_audio.is_some_and(|key| self.audio_allowed(key));
         let selected = saved_audio.filter(|key| verified && image == Some(*key));
@@ -492,6 +540,8 @@ impl Live {
             drafts::Media::Document => chat.can_send_files,
             drafts::Media::Photo => chat.can_send_photos,
             drafts::Media::Video => chat.can_send_videos,
+            drafts::Media::Audio => chat.permits_forward(ForwardKind::Audio),
+            drafts::Media::Voice => chat.permits_forward(ForwardKind::Voice),
             drafts::Media::Forward => false,
         };
         if !self.shown || !allowed || self.search.is_open() {
@@ -507,6 +557,21 @@ impl Live {
                             && panel.status.is_some_and(|status| status.can_send_media)
                             && panel.rows.iter().any(|row| row.id == topic && !row.closed)
                     })
+            }
+            None if matches!(media, drafts::Media::Audio | drafts::Media::Voice) => {
+                !chat.forum
+                    && !chat.protected
+                    && chat.sends_as_account(owner)
+                    && (chat.private_user.is_some_and(|user| {
+                        user == owner
+                            || self
+                                .users
+                                .get(&user)
+                                .is_some_and(|user| user.regular_forward_target)
+                    }) || chat
+                        .supergroup
+                        .and_then(|id| self.forward_groups.get(&id))
+                        .is_some_and(|group| group.allows_destination()))
             }
             None => !chat.forum,
         };
@@ -546,6 +611,7 @@ impl Live {
             catalog_revision: self.catalog_revision,
             catalog_filtering: !self.catalog_query.is_empty(),
             account_search: self.account_search.view(),
+            public_search: self.public_search.view(),
             contacts: self.contacts.view(),
             forum: self.forum_view(),
             active: self.catalog.0.get(&self.history.chat).cloned(),
@@ -597,6 +663,8 @@ impl Live {
             can_attach: self.media_target(drafts::Media::Document).is_some(),
             can_send_photo: self.media_target(drafts::Media::Photo).is_some(),
             can_send_video: self.media_target(drafts::Media::Video).is_some(),
+            can_send_audio: self.media_target(drafts::Media::Audio).is_some(),
+            can_send_voice: self.media_target(drafts::Media::Voice).is_some(),
             chat_controls_busy: self.chat_controls_busy(self.history.chat),
             search: self.search.snapshot(self.search_busy()),
         }
@@ -836,6 +904,7 @@ impl Live {
     }
 
     fn reset_topic_history(&mut self, topic: Option<i32>) {
+        self.public_search.close();
         self.transfer.discard_preparation();
         self.history.open(self.history.chat);
         self.history.forum_topic = topic;
@@ -1350,6 +1419,19 @@ impl Live {
         self.dirty = true;
     }
 
+    fn submit_public(
+        &mut self,
+        request: Option<(public_search::Request, Value)>,
+        send: &mut impl FnMut(Value) -> u64,
+    ) {
+        if let Some((request, body)) = request
+            && !self.submit(body, Request::Public(request), send)
+        {
+            self.public_search
+                .failed(request, "Telegram requests are busy. Try again shortly.");
+        }
+    }
+
     pub fn action(&mut self, action: Action, send: &mut impl FnMut(Value) -> u64) {
         self.notice = "";
         self.dirty = true;
@@ -1365,6 +1447,11 @@ impl Live {
             return;
         }
         if !self.shown && !matches!(action, Action::Send { .. }) {
+            return;
+        }
+        if let Action::PublicSearch(action) = action {
+            let request = self.public_search.action(action);
+            self.submit_public(request, send);
             return;
         }
         let active = self.history.chat;
@@ -1394,10 +1481,16 @@ impl Live {
                     | Action::Attach { .. }
                     | Action::PreparePhoto { .. }
                     | Action::PrepareVideo { .. }
+                    | Action::PrepareAudio { .. }
                     | Action::ConfirmDocument { .. }
                     | Action::ConfirmPhoto { .. }
                     | Action::ConfirmVideo { .. }
+                    | Action::ConfirmAudio { .. }
                     | Action::Download { .. }
+                    | Action::RecordVoice(_)
+                    | Action::StopVoiceRecording(_)
+                    | Action::PlayVideo(_)
+                    | Action::StopVideo
             )
         {
             return;
@@ -1405,10 +1498,13 @@ impl Live {
         let attachment_media = match &action {
             Action::Attach { .. } | Action::ConfirmDocument { .. } => drafts::Media::Document,
             Action::PreparePhoto { .. } | Action::ConfirmPhoto { .. } => drafts::Media::Photo,
+            Action::PrepareAudio { kind, .. } | Action::ConfirmAudio { kind, .. } => {
+                drafts::Media::from_audio(*kind)
+            }
             _ => drafts::Media::Video,
         };
         match action {
-            Action::Show(_) => unreachable!(),
+            Action::Show(_) | Action::PublicSearch(_) => unreachable!(),
             Action::SearchOpen(chat, open) if chat == active && chat != 0 => {
                 if open {
                     self.reaction_panel.close();
@@ -1436,7 +1532,10 @@ impl Live {
             }
             Action::Attach { destination, path }
             | Action::PreparePhoto { destination, path }
-            | Action::PrepareVideo { destination, path } => {
+            | Action::PrepareVideo { destination, path }
+            | Action::PrepareAudio {
+                destination, path, ..
+            } => {
                 // Media actions from the UI carry the selected topic, never just the chat.
                 let media = attachment_media;
                 if let Some(problem) = self.media_send_blocker() {
@@ -1449,6 +1548,14 @@ impl Live {
                         drafts::Media::Document => self.transfer.attach(destination, path),
                         drafts::Media::Photo => self.transfer.prepare_photo(destination, path),
                         drafts::Media::Video => self.transfer.prepare_video(destination, path),
+                        drafts::Media::Audio => {
+                            self.transfer
+                                .prepare_audio(destination, AudioKind::Track, path)
+                        }
+                        drafts::Media::Voice => {
+                            self.transfer
+                                .prepare_audio(destination, AudioKind::Voice, path)
+                        }
                         drafts::Media::Forward => unreachable!(),
                     }
                 }
@@ -1467,6 +1574,12 @@ impl Live {
                 destination,
                 token,
                 caption,
+            }
+            | Action::ConfirmAudio {
+                destination,
+                token,
+                caption,
+                ..
             } => {
                 let media = attachment_media;
                 if let Some(problem) = self.media_send_blocker() {
@@ -1491,6 +1604,22 @@ impl Live {
                             self.transfer
                                 .confirm_video(destination, token, &caption, journal, send)
                         }
+                        drafts::Media::Audio => self.transfer.confirm_audio(
+                            destination,
+                            AudioKind::Track,
+                            token,
+                            &caption,
+                            journal,
+                            send,
+                        ),
+                        drafts::Media::Voice => self.transfer.confirm_audio(
+                            destination,
+                            AudioKind::Voice,
+                            token,
+                            &caption,
+                            journal,
+                            send,
+                        ),
                         drafts::Media::Forward => unreachable!(),
                     }
                 }
@@ -1516,6 +1645,24 @@ impl Live {
                 self.transfer.play_audio(key, pause);
             }
             Action::StopAudio => self.transfer.stop_audio(false),
+            Action::RecordVoice(destination) => {
+                if let Some(problem) = self.media_send_blocker() {
+                    self.notice = problem;
+                } else if self.media_target(drafts::Media::Voice) != Some(destination) {
+                    self.notice = "Recording is unavailable for this recipient.";
+                } else if !self.transfer.recording_available() {
+                    self.notice =
+                        "Recording requires a focused Linux window and Streamer mode off.";
+                } else {
+                    self.forward.close_picker();
+                    self.transfer.record_voice(destination);
+                }
+            }
+            Action::StopVoiceRecording(destination) if self.destination() == Some(destination) => {
+                self.transfer.stop_recording();
+            }
+            Action::PlayVideo(key) if self.video_allowed(key) => self.transfer.play_video(key),
+            Action::StopVideo => self.transfer.stop_video(false),
             Action::CloseImage => self.transfer.close_preview(),
             Action::CancelTransfer => self.transfer.cancel(send),
             Action::List(list) => {
@@ -1997,6 +2144,7 @@ impl Live {
     }
 
     pub fn timeout(&mut self, now: Instant) {
+        self.dirty |= self.public_search.tick(now);
         if self.write.as_ref().is_some_and(|write| now >= write.until) {
             self.finish_write(composer::Outcome::Unconfirmed);
         }
@@ -2022,6 +2170,7 @@ impl Live {
                 }
                 match request {
                     Request::Contacts(request) => self.contacts.timeout(*request),
+                    Request::Public(request) => self.public_search.failed(*request, "Public lookup timed out. Try again when Telegram reconnects."),
                     Request::AccountQuery(token) if self.account_search.accepts(*token) => {
                         self.account_search.querying = false;
                         self.account_search.status = "Telegram search timed out. Try again.";
@@ -2057,6 +2206,7 @@ impl Live {
     }
 
     pub fn event(&mut self, v: &Value, send: &mut impl FnMut(Value) -> u64) {
+        self.dirty |= self.public_search.update(v);
         self.revalidate_download(send);
         if self.transfer.mismatched_upload_update(v) {
             return;
@@ -2385,6 +2535,10 @@ impl Live {
             return;
         }
         match req {
+            Request::Public(request) => {
+                let request = self.public_search.response(request, v);
+                self.submit_public(request, send);
+            }
             Request::Contacts(request) => {
                 self.contact_response(request, v, send);
                 return;
@@ -3430,7 +3584,7 @@ mod tests {
     }
 
     #[test]
-    fn video_preparation_requires_verified_destination_and_current_permission() {
+    fn media_preparation_requires_verified_destination_and_current_permission() {
         let mut live = Live {
             shown: true,
             ..Live::default()
@@ -3463,6 +3617,11 @@ mod tests {
             &mut send,
         );
         assert_eq!(live.media_target(drafts::Media::Video), Some(1.into()));
+        live.event(
+            &json!({"@type":"updateChatPermissions","chat_id":1,
+            "permissions":{"can_send_videos":true,"can_send_audios":true,"can_send_voice_notes":false}}),
+            &mut send,
+        );
         live.catalog.0.get_mut(&1).unwrap().supergroup = Some(1);
         live.forum = Some(forum::Panel::new(1));
         live.history.forum_topic = Some(10);
@@ -3481,6 +3640,7 @@ mod tests {
         });
         live.event(&group("chatMemberStatusRestricted"), &mut send);
         assert!(live.media_target(drafts::Media::Video).is_none());
+        assert!(live.media_target(drafts::Media::Audio).is_none());
         live.event(&group("chatMemberStatusMember"), &mut send);
         assert_eq!(
             live.media_target(drafts::Media::Video),
@@ -3489,12 +3649,21 @@ mod tests {
                 topic: Some(10)
             })
         );
+        assert_eq!(
+            live.media_target(drafts::Media::Audio),
+            Some(Destination {
+                chat: 1,
+                topic: Some(10)
+            }),
+        );
+        assert!(live.media_target(drafts::Media::Voice).is_none());
         live.event(
             &json!({"@type":"updateChatMessageSender","chat_id":1,
             "message_sender_id":{"@type":"messageSenderChat","chat_id":8}}),
             &mut send,
         );
         assert!(live.media_target(drafts::Media::Video).is_none());
+        assert!(live.media_target(drafts::Media::Audio).is_none());
     }
 
     #[test]

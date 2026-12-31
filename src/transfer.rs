@@ -2,7 +2,7 @@ use crate::file_io::{self, CACHE_LIMIT, FILE_LIMIT, Job, ResultKind, Staged, Tic
 use crate::{
     composer::{Outcome, Receipt, Write},
     drafts::{Destination, Journal, Media},
-    playback, preview,
+    playback, preview, recording,
 };
 use serde_json::{Value, json};
 use std::{
@@ -57,6 +57,15 @@ pub struct VideoPreview {
     pub bytes: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct AudioPreview {
+    pub destination: Destination,
+    pub token: u64,
+    pub kind: AudioKind,
+    pub duration: u32,
+    pub bytes: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct View {
     pub label: &'static str,
@@ -65,12 +74,18 @@ pub struct View {
     pub cancelable: bool,
     pub saved_image: Option<MediaKey>,
     pub saved_audio: Option<MediaKey>,
+    pub saved_video: Option<MediaKey>,
+    pub video_allowed: bool,
+    pub video_playback: playback::Status,
     pub audio_allowed: bool,
     pub playback: playback::Status,
     pub preview: Option<(MediaKey, ImageState)>,
     pub document: Option<DocumentPreview>,
     pub photo: Option<PhotoPreview>,
     pub video: Option<VideoPreview>,
+    pub outgoing_audio: Option<AudioPreview>,
+    pub recording: Option<recording::View>,
+    pub recording_allowed: bool,
 }
 
 enum Active {
@@ -87,7 +102,19 @@ enum Active {
         ticket: Ticket,
     },
     ReadyDocument(Staged),
-    ReadyVideo(file_io::Video),
+    ReadyVideo(file_io::Inspected<crate::video::Metadata>),
+    PreparingAudio {
+        destination: Destination,
+        kind: AudioKind,
+        ticket: Ticket,
+    },
+    ReadyAudio(file_io::Inspected<u32>, Option<Arc<recording::Control>>),
+    #[cfg(target_os = "linux")]
+    Recording {
+        destination: Destination,
+        control: Arc<recording::Control>,
+        ticket: Ticket,
+    },
     ReadyPhoto {
         staged: Staged,
         width: u32,
@@ -104,6 +131,7 @@ enum Active {
         key: MediaKey,
         image: bool,
         audio: Option<AudioKind>,
+        video: bool,
         limit: u64,
         reserved: u64,
         request: u64,
@@ -115,6 +143,7 @@ enum Active {
         key: MediaKey,
         image: bool,
         audio: Option<AudioKind>,
+        video: bool,
         ticket: Ticket,
     },
     Preview {
@@ -133,6 +162,12 @@ pub struct Transfer {
     saved_image: Option<File>,
     saved_audio: Option<File>,
     player: playback::Player,
+    video_player: playback::Player,
+    recording_focus: Arc<recording::Focus>,
+    audio_privacy: Arc<playback::Privacy>,
+    saved_video: Option<(File, (u64, std::time::SystemTime))>,
+    #[cfg(target_os = "linux")]
+    staging: PathBuf,
     consumed: u64,
     preview_token: u64,
     view: View,
@@ -142,7 +177,9 @@ pub struct Transfer {
 impl Transfer {
     pub fn new(staging: PathBuf, cache: PathBuf) -> io::Result<Self> {
         Ok(Self {
-            io: Some(file_io::Worker::start(staging)?),
+            io: Some(file_io::Worker::start(staging.clone())?),
+            #[cfg(target_os = "linux")]
+            staging,
             cache,
             ..Self::default()
         })
@@ -152,6 +189,8 @@ impl Transfer {
         View {
             audio_allowed: self.player.available(),
             playback: self.player.status(),
+            video_allowed: cfg!(target_os = "linux") && self.video_player.available(),
+            video_playback: self.video_player.status(),
             ..self.view.clone()
         }
     }
@@ -161,16 +200,59 @@ impl Transfer {
     }
 
     pub fn audio_privacy(&mut self, privacy: Arc<playback::Privacy>) {
+        self.audio_privacy = privacy.clone();
+        self.video_player.set_privacy(privacy.clone());
         self.player.set_privacy(privacy);
     }
 
+    pub fn saved_video_key(&self) -> Option<MediaKey> {
+        self.saved_video.as_ref().and(self.view.saved_video)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn play_video(&mut self, key: MediaKey) {
+        if self.view.recording.is_some() || self.saved_video_key() != Some(key) {
+            return;
+        }
+        if let Some((file, stamp)) = &self.saved_video
+            && self.video_player.available()
+        {
+            self.player.stop();
+            self.video_player
+                .play_video(key, file, self.staging.clone(), *stamp);
+            self.changed = true;
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn play_video(&mut self, _key: MediaKey) {}
+
+    pub fn stop_video(&mut self, forget: bool) {
+        self.video_player.stop();
+        if forget {
+            self.saved_video = None;
+            self.view.saved_video = None;
+        }
+        self.changed = true;
+    }
+
+    pub fn poll_video(&mut self, selected: Option<MediaKey>) {
+        if self.view.saved_video.is_some() && self.view.saved_video != selected {
+            self.stop_video(true);
+        }
+        let previous = self.video_player.status();
+        self.video_player.poll(selected);
+        self.changed |= previous != self.video_player.status();
+    }
+
     pub fn play_audio(&mut self, key: MediaKey, pause: bool) {
-        if self.view.saved_audio != Some(key) {
+        if self.view.recording.is_some() || self.view.saved_audio != Some(key) {
             return;
         }
         if pause {
             self.player.toggle_pause(key);
         } else if let Some(file) = &self.saved_audio {
+            self.video_player.stop();
             self.player.play(key, file);
         }
         self.changed = true;
@@ -214,6 +296,8 @@ impl Transfer {
         self.view.document = None;
         self.view.photo = None;
         self.view.video = None;
+        self.view.outgoing_audio = None;
+        self.view.recording = None;
         self.status(label, false, false, 0);
     }
 
@@ -255,6 +339,7 @@ impl Transfer {
         self.discard_document();
         self.discard_photo();
         self.discard_video();
+        self.discard_audio();
     }
 
     pub fn confirm_document(
@@ -423,6 +508,187 @@ impl Transfer {
         self.start_upload(destination, Media::Video, video.staged, request);
     }
 
+    pub fn prepare_audio(&mut self, destination: Destination, kind: AudioKind, path: PathBuf) {
+        if self.active.is_some() {
+            return;
+        }
+        let ticket = Arc::new(AtomicBool::new(false));
+        if self.io.as_ref().is_some_and(|worker| {
+            worker.submit(Job::Audio {
+                source: path,
+                kind,
+                ticket: ticket.clone(),
+            })
+        }) {
+            self.close_preview();
+            self.active = Some(Active::PreparingAudio {
+                destination,
+                kind,
+                ticket,
+            });
+            self.status("Validating the staged audio…", true, true, 0);
+        } else {
+            self.complete("The file worker is unavailable.");
+        }
+    }
+
+    pub fn set_recording_focus(&mut self, focus: Arc<recording::Focus>) {
+        self.recording_focus = focus;
+    }
+
+    pub fn recording_available(&self) -> bool {
+        recording::SUPPORTED && self.recording_focus.active() && !self.audio_privacy.blocked()
+    }
+
+    pub fn record_voice(&mut self, destination: Destination) {
+        #[cfg(target_os = "linux")]
+        {
+            if self.active.is_some() || !self.recording_available() {
+                return;
+            }
+            let Some(control) =
+                recording::Control::new(self.recording_focus.clone(), self.audio_privacy.clone())
+                    .map(Arc::new)
+            else {
+                return;
+            };
+            self.stop_audio(false);
+            self.stop_video(false);
+            let ticket = Arc::new(AtomicBool::new(false));
+            if self.io.as_ref().is_some_and(|worker| {
+                worker.submit(Job::Record {
+                    control: control.clone(),
+                    ticket: ticket.clone(),
+                })
+            }) {
+                self.view.recording = Some(control.view());
+                self.active = Some(Active::Recording {
+                    destination,
+                    control,
+                    ticket,
+                });
+                self.status("Opening microphone…", true, true, 0);
+            } else {
+                self.complete("The file worker is unavailable.");
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = destination;
+    }
+
+    pub fn stop_recording(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(Active::Recording { control, .. }) = &self.active {
+            control.stop();
+            self.changed = true;
+        }
+    }
+
+    pub fn discard_recording(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(Active::Recording { control, .. }) = &self.active {
+            control.cancel();
+            self.changed = true;
+        }
+        if matches!(self.active, Some(Active::ReadyAudio(_, Some(_)))) {
+            self.complete("Voice recording discarded.");
+        }
+    }
+
+    fn review_audio(
+        &mut self,
+        destination: Destination,
+        kind: AudioKind,
+        audio: file_io::Inspected<u32>,
+        control: Option<Arc<recording::Control>>,
+    ) {
+        self.preview_token = self.preview_token.wrapping_add(1);
+        self.view.outgoing_audio = Some(AudioPreview {
+            destination,
+            token: self.preview_token,
+            kind,
+            duration: audio.metadata,
+            bytes: audio.staged.size,
+        });
+        self.active = Some(Active::ReadyAudio(audio, control));
+        self.status("", true, false, 0);
+    }
+
+    fn discard_audio(&mut self) {
+        self.discard_recording();
+        match &self.active {
+            Some(Active::PreparingAudio { ticket, .. }) => {
+                if !ticket.swap(true, Ordering::AcqRel) {
+                    self.status("Canceling audio preparation…", true, false, 0);
+                }
+            }
+            Some(Active::ReadyAudio(_, None)) => self.complete("Audio attachment canceled."),
+            _ => {}
+        }
+    }
+
+    pub fn confirm_audio(
+        &mut self,
+        destination: Destination,
+        kind: AudioKind,
+        token: u64,
+        caption: &str,
+        mut journal: Option<&mut Journal>,
+        send: &mut impl FnMut(Value) -> u64,
+    ) {
+        if !self.view.outgoing_audio.is_some_and(|audio| {
+            audio.destination == destination && audio.kind == kind && audio.token == token
+        }) {
+            return;
+        }
+        if caption.encode_utf16().take(CAPTION_LIMIT + 1).count() > CAPTION_LIMIT {
+            self.status(
+                "The caption is over the 1,024-character limit.",
+                true,
+                false,
+                0,
+            );
+            return;
+        }
+        let Some(Active::ReadyAudio(audio, control)) = self.active.take() else {
+            return;
+        };
+        if control.as_ref().is_some_and(|control| control.canceled()) {
+            self.complete("Voice recording discarded.");
+            return;
+        }
+        if !audio.unchanged() {
+            self.complete("The selected or staged audio changed. Select it again.");
+            return;
+        }
+        let Some(path) = audio.staged.path.to_str() else {
+            self.complete("The staging path is not valid Unicode.");
+            return;
+        };
+        let media = Media::from_audio(kind);
+        if let Err(problem) = self.reserve_upload(journal.as_deref_mut(), destination, media) {
+            self.complete(problem);
+            return;
+        }
+        if control.as_ref().is_some_and(|control| control.canceled()) {
+            if journal.is_some_and(|journal| journal.settle_media(destination, media).is_ok()) {
+                self.complete("Voice recording discarded.");
+            } else {
+                self.complete(
+                    "Recording discarded. Review the attachment warning before trying again.",
+                );
+            }
+            return;
+        }
+        let request = send(json!({
+            "@type":"sendMessage","chat_id":destination.chat,"topic_id":destination.td_topic(),
+            "reply_to":null,"options":null,"reply_markup":null,
+            "input_message_content":crate::audio_send::input(kind, path, audio.metadata, caption_value(caption)),
+        }));
+        self.view.outgoing_audio = None;
+        self.start_upload(destination, media, audio.staged, request);
+    }
+
     pub fn discard_photo(&mut self) {
         match &self.active {
             Some(Active::PreparingPhoto { ticket, .. }) => {
@@ -562,6 +828,8 @@ impl Transfer {
                 Media::Document => "Attachment sent. Telegram confirmed delivery.",
                 Media::Photo => "Photo sent. Telegram confirmed delivery.",
                 Media::Video => "Video sent. Telegram confirmed delivery.",
+                Media::Audio => "Audio sent. Telegram confirmed delivery.",
+                Media::Voice => "Voice note sent. Telegram confirmed delivery.",
                 Media::Forward => unreachable!("forwarding does not upload files"),
             },
             Outcome::Failed => "Telegram could not send the attachment.",
@@ -627,6 +895,7 @@ impl Transfer {
             key,
             image,
             audio,
+            video: matches!(attachment.kind, AttachmentKind::Video(_)),
             limit,
             reserved: size,
             request,
@@ -707,10 +976,13 @@ impl Transfer {
 
     pub fn poll(
         &mut self,
-        allowed: [Option<Destination>; 3],
+        allowed: [Option<Destination>; 5],
         allowed_image: Option<MediaKey>,
         send: &mut impl FnMut(Value) -> u64,
     ) {
+        let available = self.recording_available();
+        self.changed |= self.view.recording_allowed != available;
+        self.view.recording_allowed = available;
         if matches!(&self.active, Some(Active::Upload { write, .. }) if Instant::now() >= write.until)
         {
             self.finish_upload(Outcome::Unconfirmed);
@@ -740,7 +1012,17 @@ impl Transfer {
                 self.complete("The download timed out. Select the file to try again.");
             }
         }
-        let [document_target, photo_target, video_target] = allowed;
+        let [
+            document_target,
+            photo_target,
+            video_target,
+            track_target,
+            voice_target,
+        ] = allowed;
+        let audio_target = |kind| match kind {
+            AudioKind::Track => track_target,
+            AudioKind::Voice => voice_target,
+        };
         if self
             .view
             .document
@@ -766,6 +1048,35 @@ impl Transfer {
             || matches!(self.active, Some(Active::PreparingVideo { destination, .. }) if Some(destination) != video_target)
         {
             self.discard_video();
+        }
+        if self
+            .view
+            .outgoing_audio
+            .is_some_and(|audio| Some(audio.destination) != audio_target(audio.kind))
+            || matches!(self.active, Some(Active::PreparingAudio { destination, kind, .. })
+                if Some(destination) != audio_target(kind))
+        {
+            self.discard_audio();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(Active::Recording {
+            destination,
+            control,
+            ..
+        }) = &self.active
+        {
+            if Some(*destination) != voice_target {
+                control.cancel();
+            }
+            let view = control.view();
+            if self.view.recording != Some(view) {
+                self.view.recording = Some(view);
+                self.changed = true;
+            }
+        }
+        if matches!(&self.active, Some(Active::ReadyAudio(_, Some(control))) if control.canceled())
+        {
+            self.discard_recording();
         }
         let Some(done) = self.io.as_ref().and_then(file_io::Worker::completion) else {
             return;
@@ -798,6 +1109,44 @@ impl Transfer {
                     }
                     Err(error) => self.complete(file_error(&error)),
                     _ => self.complete("The attachment could not be staged."),
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Some(Active::Recording {
+                destination,
+                control,
+                ticket,
+            }) if Arc::ptr_eq(&ticket, &done.ticket) => {
+                self.view.recording = None;
+                if Some(destination) != voice_target || control.canceled() {
+                    self.complete("Voice recording discarded.");
+                    return;
+                }
+                match done.result {
+                    Ok(ResultKind::Recording(Ok(audio))) => {
+                        self.review_audio(destination, AudioKind::Voice, audio, Some(control));
+                    }
+                    Ok(ResultKind::Recording(Err(error))) => self.complete(error),
+                    Err(error) => self.complete(file_error(&error)),
+                    _ => self.complete("Could not prepare the voice recording."),
+                }
+            }
+            Some(Active::PreparingAudio {
+                destination,
+                kind,
+                ticket,
+            }) if Arc::ptr_eq(&ticket, &done.ticket) => {
+                if Some(destination) != audio_target(kind) || ticket.load(Ordering::Acquire) {
+                    self.complete("Audio preparation canceled.");
+                    return;
+                }
+                match done.result {
+                    Ok(ResultKind::Audio(Ok(audio))) => {
+                        self.review_audio(destination, kind, audio, None)
+                    }
+                    Ok(ResultKind::Audio(Err(error))) => self.complete(error),
+                    Err(error) => self.complete(file_error(&error)),
+                    _ => self.complete("The audio could not be prepared."),
                 }
             }
             Some(Active::PreparingVideo {
@@ -857,6 +1206,7 @@ impl Transfer {
                 key,
                 image,
                 audio,
+                video,
                 ticket,
             }) if Arc::ptr_eq(&ticket, &done.ticket) => {
                 send(json!({"@type":"deleteFile","file_id":key.file}));
@@ -869,6 +1219,14 @@ impl Transfer {
                             self.player.stop();
                             self.saved_audio = Some(saved);
                             self.view.saved_audio = Some(key);
+                        } else if video {
+                            self.stop_video(true);
+                            if let Ok(info) = saved.metadata()
+                                && let Ok(modified) = info.modified()
+                            {
+                                self.saved_video = Some((saved, (info.len(), modified)));
+                                self.view.saved_video = Some(key);
+                            }
                         }
                         self.complete(match audio {
                             Some(AudioKind::Voice) => {
@@ -905,6 +1263,7 @@ impl Transfer {
             key,
             image,
             audio,
+            video,
             limit,
             reserved,
             target,
@@ -957,6 +1316,7 @@ impl Transfer {
                 key,
                 image,
                 audio,
+                video,
                 ticket,
             });
             self.status("Saving to the chosen path…", true, true, 100);
@@ -1083,6 +1443,8 @@ fn upload_file_id(content: &Value, media: Media) -> i64 {
             .map_or(0, |size| id(&size["photo"]["id"])),
         Media::Document => id(&content["document"]["document"]["id"]),
         Media::Video => id(&content["video"]["video"]["id"]),
+        Media::Audio => id(&content["audio"]["audio"]["id"]),
+        Media::Voice => id(&content["voice_note"]["voice"]["id"]),
         Media::Forward => unreachable!("forwarding does not upload files"),
     }
 }
@@ -1123,7 +1485,7 @@ mod tests {
         transfer.prepare_photo(1, source.into());
         let until = Instant::now() + Duration::from_secs(2);
         while Instant::now() < until {
-            transfer.poll([None, Some(1.into()), None], None, &mut no_send);
+            transfer.poll([None, Some(1.into()), None, None, None], None, &mut no_send);
             if let Some(photo) = transfer.view.photo.as_ref() {
                 return photo.token;
             }
@@ -1166,7 +1528,7 @@ mod tests {
         assert!(transfer.view.photo.is_none());
 
         let token = prepare_fixture(&mut transfer, &source);
-        transfer.poll([None, Some(2.into()), None], None, &mut no_send);
+        transfer.poll([None, Some(2.into()), None, None, None], None, &mut no_send);
         transfer.confirm_photo(1, token, "", Some(&mut journal), &mut no_send);
         assert!(transfer.view.photo.is_none());
 
@@ -1256,7 +1618,7 @@ mod tests {
             panic!("fixture upload was not submitted");
         };
         write.until = Instant::now();
-        transfer.poll([None, Some(1.into()), None], None, &mut no_send);
+        transfer.poll([None, Some(1.into()), None, None, None], None, &mut no_send);
         assert!(staged_path.is_file());
         assert!(transfer.upload_blocked());
         assert!(!transfer.uploading());
@@ -1331,7 +1693,7 @@ mod tests {
 
         transfer.preview_image(key);
         assert!(matches!(transfer.view.preview, Some((id, ImageState::Loading)) if id == key));
-        transfer.poll([None; 3], Some(other_chat), &mut |_| {
+        transfer.poll([None; 5], Some(other_chat), &mut |_| {
             panic!("preview must not use TDLib")
         });
         assert!(transfer.view.preview.is_none());

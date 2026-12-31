@@ -11,7 +11,7 @@ use std::{
 
 const INVALID: &str =
     "Choose a complete MP4 with H.264 video and optional AAC audio (up to 1080p).";
-const PROBE_MISSING: &str = "Video preview requires FFprobe. Set SYNTRAGRAM_FFPROBE to its trusted absolute path and relaunch.";
+const PROBE_MISSING: &str = "Media validation requires FFprobe. Set SYNTRAGRAM_FFPROBE to its trusted absolute path and relaunch.";
 const OUTPUT_LIMIT: u64 = 8192;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -127,6 +127,15 @@ pub fn inspect(
     ticket: &AtomicBool,
     ending: &AtomicBool,
 ) -> Result<Metadata, &'static str> {
+    inspect_until(path, || {
+        ticket.load(Ordering::Acquire) || ending.load(Ordering::Acquire)
+    })
+}
+
+pub fn inspect_until(path: &Path, canceled: impl Fn() -> bool) -> Result<Metadata, &'static str> {
+    if canceled() {
+        return Err("Video preparation canceled.");
+    }
     let mut header = [0_u8; 12];
     File::open(path)
         .and_then(|mut file| file.read_exact(&mut header))
@@ -137,14 +146,54 @@ pub fn inspect(
         return Err(INVALID);
     }
 
+    let output = probe_file(
+        path,
+        &[
+            "-f",
+            "mov",
+            "-enable_drefs",
+            "0",
+            "-use_absolute_path",
+            "0",
+            "-max_streams",
+            "2",
+            "-count_packets",
+            "-show_entries",
+            "stream=codec_type,codec_name,width,height,nb_read_packets,nb_frames:format=duration:format_tags=major_brand",
+        ],
+        canceled,
+        INVALID,
+    )?;
+    metadata(&output)
+}
+
+/// Runs a fixed-argument probe against private staged media and returns bounded metadata.
+pub(crate) fn probe_file(
+    path: &Path,
+    args: &[&str],
+    canceled: impl Fn() -> bool,
+    invalid: &'static str,
+) -> Result<Vec<u8>, &'static str> {
+    if canceled() {
+        return Err("Media preparation canceled.");
+    }
     let mut command = Command::new(probe_path().ok_or(PROBE_MISSING)?);
-    // Limit the demuxer, protocols, and external references. Inspect only the private staged copy.
-    command.args([
-        "-v", "error", "-max_alloc", "16777216", "-protocol_whitelist", "file",
-        "-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0", "-max_streams", "2", "-count_packets",
-        "-show_entries", "stream=codec_type,codec_name,width,height,nb_read_packets,nb_frames:format=duration:format_tags=major_brand",
-        "-of", "json", "-i",
-    ]).arg(path).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .args([
+            "-v",
+            "error",
+            "-max_alloc",
+            "16777216",
+            "-protocol_whitelist",
+            "file",
+        ])
+        .args(args)
+        .args(["-of", "json", "-i"])
+        .arg(path)
+        .env_remove("FFREPORT")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -158,10 +207,10 @@ pub fn inspect(
         let errors = scope.spawn(|| read_output(stderr));
         let deadline = Instant::now() + PROBE_TIMEOUT;
         let status = loop {
-            if ticket.load(Ordering::Acquire) || ending.load(Ordering::Acquire) {
+            if canceled() {
                 let _ = child.kill();
                 let _ = child.wait();
-                break Err("Video preparation canceled.");
+                break Err("Media preparation canceled.");
             }
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
@@ -169,16 +218,16 @@ pub fn inspect(
                 _ => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    break Err("Could not inspect the video within the preparation limit.");
+                    break Err("Could not inspect the media within the preparation limit.");
                 }
             }
         }?;
-        let output = output.join().map_err(|_| INVALID)?.map_err(|_| INVALID)?;
-        let errors = errors.join().map_err(|_| INVALID)?.map_err(|_| INVALID)?;
-        if !status.success() || !errors.is_empty() {
-            return Err(INVALID);
+        let output = output.join().map_err(|_| invalid)?.map_err(|_| invalid)?;
+        let errors = errors.join().map_err(|_| invalid)?.map_err(|_| invalid)?;
+        if !status.success() || !errors.is_empty() || output.len() as u64 > OUTPUT_LIMIT {
+            return Err(invalid);
         }
-        metadata(&output)
+        Ok(output)
     })
 }
 

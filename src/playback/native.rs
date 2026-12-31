@@ -1,4 +1,5 @@
 use super::{PAUSE, Session, Status};
+
 use libloading::Library;
 use std::{
     ffi::{c_char, c_int, c_void},
@@ -184,6 +185,9 @@ macro_rules! symbol {
         *unsafe { $lib.get::<$ty>(concat!($name, "\0").as_bytes()) }.map_err(|_| LIBS_MISSING)?
     };
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) mod capture;
 
 struct Decoder {
     handle: *mut c_void,

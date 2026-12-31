@@ -41,6 +41,23 @@ export global LiveUi {
     in property <bool> chat-limit-reached;
     in-out property <string> catalog-input;
     in property <bool> catalog-pending;
+    in property <bool> public-open;
+    in property <bool> public-busy;
+    in property <bool> public-throttled;
+    in property <bool> public-streamer;
+    in property <int> public-result-revision;
+    in-out property <int> public-query-revision;
+    in-out property <string> public-query;
+    in property <string> public-title;
+    in property <string> public-handle;
+    in property <string> public-chat-type;
+    in property <string> public-status;
+    in property <[string]> public-messages;
+    callback public-open-panel();
+    callback public-close-panel();
+    callback public-edit(int);
+    callback public-lookup(int, string);
+    callback public-preview(int);
     in property <bool> account-search-open;
     in property <bool> account-search-busy;
     in property <string> account-search-token;
@@ -98,6 +115,13 @@ export global LiveUi {
     in property <bool> can-attach;
     in property <bool> can-send-photo;
     in property <bool> can-send-video;
+    in property <bool> can-send-audio;
+    in property <bool> can-send-voice;
+    in property <bool> can-record-voice;
+    in property <bool> recording-voice;
+    in property <int> recording-seconds;
+    in property <string> recording-label;
+    in property <int> send-audio-kind;
     in property <bool> send-video-preview;
     in property <string> send-document-name;
     in property <string> send-video-details;
@@ -111,6 +135,12 @@ export global LiveUi {
     in property <string> photo-caption;
     in property <bool> photo-caption-above;
     in property <bool> can-preview;
+    in property <bool> saved-video;
+    in property <bool> video-open-allowed;
+    in property <bool> video-player-active;
+    in property <string> video-player-notice;
+    callback play-saved-video();
+    callback stop-saved-video();
     in property <bool> audio-saved;
     in property <bool> audio-allowed;
     in property <bool> audio-playing;
@@ -128,6 +158,16 @@ export global LiveUi {
     in property <int> transfer-percent;
     in-out property <int> file-mode;
     in-out property <string> file-path;
+    in property <bool> file-picker-supported;
+    in property <bool> file-picker-busy;
+    in property <bool> file-picker-streamer;
+    in-out property <int> file-picker-epoch;
+    in-out property <string> file-picker-status;
+    changed file-mode => {
+        self.file-picker-epoch += 1;
+        self.file-picker-status = "";
+    }
+    callback browse-file();
     in property <bool> focused;
     in property <int> read-probe;
     in-out property <string> draft;
@@ -203,6 +243,9 @@ export global LiveUi {
     callback attach(string);
     callback prepare-photo(string);
     callback prepare-video(string);
+    callback prepare-audio(string, bool);
+    callback record-voice();
+    callback stop-voice-recording();
     callback confirm-photo();
     callback download(string);
     callback audio-action(bool);
@@ -382,6 +425,72 @@ component ConversationSearch inherits Rectangle {
     }
 }
 
+component PublicLookup inherits Rectangle {
+    background: Theme.panel;
+    property <bool> current: LiveUi.public-result-revision == LiveUi.public-query-revision;
+    function lookup() {
+        if !LiveUi.public-busy && !LiveUi.public-throttled && !LiveUi.public-streamer {
+            LiveUi.public-query-revision += 1;
+            LiveUi.public-lookup(LiveUi.public-query-revision, LiveUi.public-query);
+        }
+    }
+
+    VerticalLayout {
+        padding: 12px; spacing: 7px;
+        Label { text: "Public lookup"; font-weight: 700; }
+        Field {
+            height: 37px;
+            placeholder: "@username";
+            value <=> LiveUi.public-query;
+            changed-text(_) => {
+                LiveUi.public-query-revision += 1;
+                LiveUi.public-edit(LiveUi.public-query-revision);
+            }
+            submitted(_) => { root.lookup(); }
+        }
+        HorizontalLayout {
+            spacing: 5px;
+            Action {
+                label: "Look up";
+                enabled: LiveUi.public-query != "" && !LiveUi.public-busy && !LiveUi.public-throttled;
+                clicked => { root.lookup(); }
+            }
+            Action { label: "Cancel"; clicked => { LiveUi.public-close-panel(); } }
+        }
+        Label {
+            text: LiveUi.public-throttled ? "Telegram limited requests. Wait before retrying."
+                : root.current ? LiveUi.public-status : "Enter an exact public username.";
+            color: Theme.muted; wrap: word-wrap;
+        }
+        if root.current && LiveUi.public-handle != "" : Label {
+            text: LiveUi.public-title;
+            font-weight: 700;
+            wrap: word-wrap;
+        }
+        if root.current && LiveUi.public-handle != "" : Label {
+            text: LiveUi.public-handle + " · " + LiveUi.public-chat-type;
+            color: Theme.muted; wrap: word-wrap;
+        }
+        if root.current && LiveUi.public-handle != "" : Action {
+            label: "Preview";
+            enabled: !LiveUi.public-busy && !LiveUi.public-throttled;
+            clicked => { LiveUi.public-preview(LiveUi.public-query-revision); }
+        }
+        if root.current && LiveUi.public-messages.length > 0 : ScrollView {
+            horizontal-scrollbar-policy: always-off;
+            vertical-stretch: 1;
+            VerticalLayout {
+                width: parent.width;
+                alignment: start;
+                spacing: 8px;
+                for message in LiveUi.public-messages : Label {
+                    text: message; wrap: word-wrap;
+                }
+            }
+        }
+    }
+}
+
 export component LivePanel inherits Rectangle {
     in property <bool> shown;
     in property <bool> compact;
@@ -453,7 +562,10 @@ export component LivePanel inherits Rectangle {
         Rectangle {
             width: 226px;
             background: Theme.panel;
-            VerticalLayout {
+            Rectangle {
+                visible: !LiveUi.public-open || LiveUi.public-streamer;
+                width: parent.width; height: parent.height;
+                VerticalLayout {
                 padding: 12px;
                 spacing: 8px;
                 HorizontalLayout {
@@ -470,6 +582,10 @@ export component LivePanel inherits Rectangle {
                             LiveUi.show-contacts(!LiveUi.contacts-open);
                         }
                     }
+                }
+                if !LiveUi.contacts-open && !LiveUi.public-streamer : Action {
+                    label: "Public username";
+                    clicked => { LiveUi.public-open-panel(); }
                 }
                 if LiveUi.contacts-open : VerticalLayout {
                     vertical-stretch: 1;
@@ -611,6 +727,10 @@ export component LivePanel inherits Rectangle {
                     enabled: !LiveUi.list-busy;
                     clicked => { LiveUi.load-chats(); }
                 }
+                }
+            }
+            if LiveUi.public-open && !LiveUi.public-streamer : PublicLookup {
+                width: parent.width; height: parent.height;
             }
         }
         Rectangle { width: 1px; background: Theme.line; }
@@ -822,13 +942,13 @@ export component LivePanel inherits Rectangle {
                     background: Theme.canvas;
                     VerticalLayout {
                         padding: 14px; spacing: 10px;
-                        Label { text: (LiveUi.send-document-name != "" ? "Send document to " : LiveUi.send-video-preview ? "Send video to " : "Send photo to ") + LiveUi.title; font-weight: 700; overflow: elide; }
-                        if LiveUi.send-video-preview || LiveUi.send-document-name != "" : Label {
+                        Label { text: (LiveUi.send-document-name != "" ? "Send document to " : LiveUi.send-video-preview ? "Send video to " : LiveUi.send-audio-kind == 1 ? "Send audio to " : LiveUi.send-audio-kind == 2 ? "Send voice note to " : "Send photo to ") + LiveUi.title; font-weight: 700; overflow: elide; }
+                        if LiveUi.send-video-preview || LiveUi.send-audio-kind != 0 || LiveUi.send-document-name != "" : Label {
                             text: LiveUi.send-document-name == "" ? LiveUi.send-video-details : LiveUi.send-document-name + " · " + LiveUi.send-video-details;
                             wrap: word-wrap;
                             color: Theme.muted;
                         }
-                        if !LiveUi.send-video-preview && LiveUi.send-document-name == "" : Rectangle {
+                        if !LiveUi.send-video-preview && LiveUi.send-audio-kind == 0 && LiveUi.send-document-name == "" : Rectangle {
                             vertical-stretch: 1; background: Theme.surface; border-radius: 10px;
                             Image {
                                 source: LiveUi.send-photo-pixels; image-fit: contain;
@@ -840,7 +960,7 @@ export component LivePanel inherits Rectangle {
                         Field { placeholder: "Optional caption"; value <=> LiveUi.send-photo-caption; }
                         HorizontalLayout {
                             spacing: 6px; alignment: start;
-                            Action { label: LiveUi.send-document-name != "" ? "Send document" : LiveUi.send-video-preview ? "Send video" : "Send photo"; strong: true; clicked => { LiveUi.confirm-photo(); } }
+                            Action { label: LiveUi.send-document-name != "" ? "Send document" : LiveUi.send-video-preview ? "Send video" : LiveUi.send-audio-kind == 1 ? "Send audio" : LiveUi.send-audio-kind == 2 ? "Send voice note" : "Send photo"; strong: true; clicked => { LiveUi.confirm-photo(); } }
                             Action { label: "Cancel"; clicked => { LiveUi.cancel-transfer(); } }
                         }
                     }
@@ -951,6 +1071,21 @@ export component LivePanel inherits Rectangle {
                     clicked => { LiveUi.file-path = ""; LiveUi.file-mode = 2; }
                 }
             }
+            if LiveUi.saved-video && !LiveUi.forward-open && !LiveUi.finding && LiveUi.file-mode == 0 : HorizontalLayout {
+                padding: 7px; spacing: 8px;
+                if LiveUi.video-open-allowed : Action {
+                    label: LiveUi.video-player-active ? "Stop video" : "Open Saved Video";
+                    clicked => {
+                        if LiveUi.video-player-active { LiveUi.stop-saved-video(); }
+                        else { LiveUi.play-saved-video(); }
+                    }
+                }
+                Label {
+                    text: LiveUi.video-open-allowed ? LiveUi.video-player-notice
+                        : "Opening saved video requires Linux and Streamer mode off.";
+                    color: Theme.muted; wrap: word-wrap;
+                }
+            }
             if LiveUi.audio-saved && !LiveUi.forward-open && !LiveUi.finding && LiveUi.file-mode == 0 : HorizontalLayout {
                 padding: 5px; spacing: 6px;
                 if LiveUi.audio-allowed : Action {
@@ -970,12 +1105,28 @@ export component LivePanel inherits Rectangle {
                     overflow: elide;
                 }
             }
+            if LiveUi.file-mode == 0 && !LiveUi.finding && !LiveUi.transfer-busy && !LiveUi.forward-open
+                && !LiveUi.image-open && (LiveUi.can-send-audio || LiveUi.can-send-voice) : HorizontalLayout {
+                padding: 5px; spacing: 6px; alignment: start;
+                if LiveUi.can-send-audio : Action {
+                    label: "Attach audio";
+                    clicked => { LiveUi.file-path = ""; LiveUi.file-mode = 5; }
+                }
+                if LiveUi.can-send-voice : Action {
+                    label: "Attach voice note";
+                    clicked => { LiveUi.file-path = ""; LiveUi.file-mode = 6; }
+                }
+                if LiveUi.can-record-voice && LiveUi.focused : Action {
+                    label: "Record voice note";
+                    clicked => { LiveUi.record-voice(); }
+                }
+            }
             if LiveUi.file-mode != 0 : Rectangle {
                 min-height: 73px; background: Theme.panel;
                 VerticalLayout {
                     padding: 8px; spacing: 5px;
                     Label {
-                        text: LiveUi.file-mode == 1 ? "Choose a local file to send as a document" : LiveUi.file-mode == 3 ? "Choose a local PNG or JPEG (up to 10 MB)" : LiveUi.file-mode == 4 ? "Choose a local H.264 MP4 (up to 64 MiB)" : "Choose a new full path to save this file";
+                        text: LiveUi.file-mode == 1 ? "Choose a local file to send as a document" : LiveUi.file-mode == 3 ? "Choose a local PNG or JPEG (up to 10 MB)" : LiveUi.file-mode == 4 ? "Choose a local H.264 MP4 (up to 64 MiB)" : LiveUi.file-mode == 5 ? "Choose a local MP3 track" : LiveUi.file-mode == 6 ? "Choose a local mono Ogg/Opus voice file" : "Choose a new full path to save this file";
                         color: Theme.muted; overflow: elide;
                     }
                     HorizontalLayout {
@@ -983,14 +1134,24 @@ export component LivePanel inherits Rectangle {
                         Field {
                             placeholder: LiveUi.file-mode == 2 ? "Absolute save path and filename" : "Absolute file path";
                             value <=> LiveUi.file-path;
+                            changed-text(_) => {
+                                LiveUi.file-picker-epoch += 1;
+                                LiveUi.file-picker-status = "";
+                            }
+                        }
+                        if LiveUi.file-mode != 2 && LiveUi.file-picker-supported : Action {
+                            label: "Browse…";
+                            enabled: !LiveUi.file-picker-busy && !LiveUi.file-picker-streamer && !LiveUi.transfer-busy;
+                            clicked => { LiveUi.browse-file(); }
                         }
                         Action {
-                            label: LiveUi.file-mode == 1 ? "Review file" : LiveUi.file-mode == 3 ? "Preview photo" : LiveUi.file-mode == 4 ? "Review video" : "Download";
+                            label: LiveUi.file-mode == 1 ? "Review file" : LiveUi.file-mode == 3 ? "Preview photo" : LiveUi.file-mode == 4 ? "Review video" : LiveUi.file-mode == 5 || LiveUi.file-mode == 6 ? "Review audio" : "Download";
                             strong: true; enabled: LiveUi.file-path != "" && !LiveUi.transfer-busy;
                             clicked => {
                                 if LiveUi.file-mode == 1 { LiveUi.attach(LiveUi.file-path); }
                                 else if LiveUi.file-mode == 3 { LiveUi.prepare-photo(LiveUi.file-path); }
                                 else if LiveUi.file-mode == 4 { LiveUi.prepare-video(LiveUi.file-path); }
+                                else if LiveUi.file-mode == 5 || LiveUi.file-mode == 6 { LiveUi.prepare-audio(LiveUi.file-path, LiveUi.file-mode == 6); }
                                 else { LiveUi.download(LiveUi.file-path); }
                                 LiveUi.file-mode = 0;
                                 LiveUi.file-path = "";
@@ -998,9 +1159,24 @@ export component LivePanel inherits Rectangle {
                         }
                         Action { label: "Cancel"; clicked => { LiveUi.file-mode = 0; LiveUi.file-path = ""; } }
                     }
+                    if LiveUi.file-picker-status != "" : Label {
+                        text: LiveUi.file-picker-status;
+                        color: Theme.muted;
+                        wrap: word-wrap;
+                    }
                 }
             }
-            if LiveUi.transfer-status != "" : Rectangle {
+            if LiveUi.recording-voice : HorizontalLayout {
+                padding: 8px; spacing: 8px;
+                Label {
+                    text: LiveUi.recording-label + " · " + LiveUi.recording-seconds + " / 60 s";
+                    font-weight: 700;
+                    horizontal-stretch: 1;
+                }
+                Action { label: "Stop for review"; clicked => { LiveUi.stop-voice-recording(); } }
+                Action { label: "Discard recording"; clicked => { LiveUi.cancel-transfer(); } }
+            }
+            if !LiveUi.recording-voice && LiveUi.transfer-status != "" : Rectangle {
                 height: 45px; background: Theme.surface;
                 VerticalLayout {
                     padding: 5px; spacing: 4px;

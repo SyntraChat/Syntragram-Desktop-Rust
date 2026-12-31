@@ -84,6 +84,20 @@ fn view_destination(view: &live::View) -> Option<crate::drafts::Destination> {
     )
 }
 
+pub fn clear_public_lookup(live: &LiveUi) {
+    let was_open = live.get_public_open();
+    live.set_public_open(false);
+    live.set_public_query("".into());
+    live.set_public_title("".into());
+    live.set_public_handle("".into());
+    live.set_public_chat_type("".into());
+    live.set_public_status("".into());
+    live.set_public_messages(ModelRc::default());
+    if was_open {
+        live.set_public_query_revision(live.get_public_query_revision().wrapping_add(1));
+    }
+}
+
 pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::View>, ready: bool) {
     let live = ui.global::<LiveUi>();
     if !ready {
@@ -101,6 +115,10 @@ pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::V
         live.set_recovery_title("".into());
         live.set_recovery_confirm(false);
         live.set_writing(false);
+        live.set_saved_video(false);
+        live.set_video_open_allowed(false);
+        live.set_video_player_active(false);
+        live.set_video_player_notice("".into());
         live.set_audio_saved(false);
         live.set_audio_playing(false);
         live.set_audio_paused(false);
@@ -146,6 +164,12 @@ pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::V
         live.set_can_attach(false);
         live.set_can_send_photo(false);
         live.set_can_send_video(false);
+        live.set_can_send_audio(false);
+        live.set_can_send_voice(false);
+        live.set_can_record_voice(false);
+        live.set_recording_voice(false);
+        live.set_recording_seconds(0);
+        live.set_recording_label("".into());
         clear_photo(&live);
         live.set_selected_file("".into());
         live.set_selected_file_id("".into());
@@ -185,6 +209,7 @@ pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::V
         live.set_contacts_status("".into());
         live.set_contact_query("".into());
         live.set_contact_query_dirty(false);
+        clear_public_lookup(&live);
         live.set_account_search_open(false);
         live.set_account_search_busy(false);
         live.set_account_search_token("".into());
@@ -336,6 +361,31 @@ pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::V
         }
         live.set_catalog_pending(false);
     }
+    let public = &next.public_search;
+    if public.open() && ui.get_capture_state() == 0 {
+        let reopening = !live.get_public_open();
+        live.set_public_open(true);
+        live.set_public_busy(public.busy);
+        live.set_public_throttled(public.throttled);
+        live.set_public_result_revision(public.revision);
+        live.set_public_title(public.title.as_str().into());
+        live.set_public_handle(public.handle.as_str().into());
+        live.set_public_chat_type(public.chat_type.into());
+        live.set_public_status(public.status.into());
+        if reopening || previous.public_search.history != public.history {
+            live.set_public_messages(ModelRc::new(VecModel::from(
+                public
+                    .history
+                    .as_deref()
+                    .into_iter()
+                    .flatten()
+                    .map(|text| slint::SharedString::from(text.as_str()))
+                    .collect::<Vec<_>>(),
+            )));
+        }
+    } else if live.get_public_open() {
+        clear_public_lookup(&live);
+    }
     if previous.contacts != next.contacts {
         let picker = &next.contacts;
         live.set_contacts_open(picker.open);
@@ -415,12 +465,16 @@ pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::V
         live.set_can_attach(next.can_attach);
         live.set_can_send_photo(next.can_send_photo);
         live.set_can_send_video(next.can_send_video);
+        live.set_can_send_audio(next.can_send_audio);
+        live.set_can_send_voice(next.can_send_voice);
         live.set_pinned(chat.position(next.list).pinned);
     } else {
         live.set_can_send(false);
         live.set_can_attach(false);
         live.set_can_send_photo(false);
         live.set_can_send_video(false);
+        live.set_can_send_audio(false);
+        live.set_can_send_voice(false);
     }
     if previous.selected != next.selected {
         if !live.get_edit().is_empty() {
@@ -526,6 +580,27 @@ pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::V
     } else {
         "".into()
     });
+    let has_video = next.transfer.saved_video.is_some_and(|key| {
+        next.active
+            .as_ref()
+            .is_some_and(|chat| chat.id == key.chat && !chat.protected)
+            && next.forum.topic == key.topic
+            && next.selected == key.message
+            && attachment.is_some_and(|file| {
+                file.id == key.file && matches!(file.kind, AttachmentKind::Video(_))
+            })
+    });
+    live.set_saved_video(has_video);
+    live.set_video_open_allowed(next.transfer.video_allowed);
+    live.set_video_player_active(has_video && next.transfer.video_playback.active);
+    live.set_video_player_notice(
+        if has_video {
+            next.transfer.video_playback.notice
+        } else {
+            ""
+        }
+        .into(),
+    );
     let save_label = match attachment.map(|file| file.kind) {
         Some(AttachmentKind::Audio(AudioKind::Voice)) => "Save voice note",
         Some(AttachmentKind::Audio(AudioKind::Track)) => "Save audio",
@@ -597,6 +672,13 @@ pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::V
         .video
         .as_ref()
         .filter(|video| next.can_send_video && destination == Some(video.destination));
+    let audio = next.transfer.outgoing_audio.filter(|audio| {
+        destination == Some(audio.destination)
+            && match audio.kind {
+                AudioKind::Track => next.can_send_audio,
+                AudioKind::Voice => next.can_send_voice,
+            }
+    });
     if let Some(document) = document {
         let token = document.token.to_string();
         if live.get_send_photo_token().as_str() != token.as_str() {
@@ -631,9 +713,46 @@ pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::V
             );
             live.set_send_photo_token(token.into());
         }
+    } else if let Some(audio) = audio {
+        let token = audio.token.to_string();
+        if live.get_send_photo_token().as_str() != token.as_str() {
+            clear_photo(&live);
+            let (kind, format) = match audio.kind {
+                AudioKind::Track => (1, "MP3"),
+                AudioKind::Voice => (2, "Ogg/Opus"),
+            };
+            live.set_send_audio_kind(kind);
+            live.set_send_video_details(
+                format!(
+                    "{format} · {}:{:02} · {:.1} MiB",
+                    audio.duration / 60,
+                    audio.duration % 60,
+                    audio.bytes as f64 / (1024.0 * 1024.0),
+                )
+                .into(),
+            );
+            live.set_send_photo_token(token.into());
+        }
     } else if !live.get_send_photo_token().is_empty() {
         clear_photo(&live);
     }
+    live.set_can_record_voice(next.can_send_voice && next.transfer.recording_allowed);
+    let recording = next.transfer.recording;
+    live.set_recording_voice(recording.is_some());
+    live.set_recording_seconds(recording.map_or(0, |view| view.seconds as i32));
+    live.set_recording_label(
+        recording
+            .map_or("", |view| {
+                if view.stopping {
+                    "Preparing recording for review…"
+                } else if view.started {
+                    "Microphone recording"
+                } else {
+                    "Opening microphone…"
+                }
+            })
+            .into(),
+    );
     live.set_transfer_status(next.transfer.label.into());
     live.set_transfer_busy(next.transfer.busy);
     live.set_transfer_cancelable(next.transfer.cancelable);
@@ -805,6 +924,7 @@ pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::V
 
 fn clear_photo(live: &LiveUi<'_>) {
     live.set_send_video_preview(false);
+    live.set_send_audio_kind(0);
     live.set_send_document_name("".into());
     live.set_send_video_details("".into());
     live.set_send_photo_token("".into());
@@ -954,6 +1074,7 @@ fn search_row(row: &search::Entry) -> SearchRow {
 }
 
 fn clear_selection(ui: &LiveUi<'_>) {
+    crate::file_picker::invalidate(ui);
     ui.set_file_mode(0);
     ui.set_file_path("".into());
     ui.set_reply("".into());

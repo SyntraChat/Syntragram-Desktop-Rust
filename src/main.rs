@@ -1,8 +1,10 @@
 mod account_search;
+mod audio_send;
 mod composer;
 mod contacts;
 mod drafts;
 mod file_io;
+mod file_picker;
 mod forum;
 mod forwarding;
 mod live;
@@ -13,7 +15,10 @@ mod platform;
 mod playback;
 mod preview;
 mod profiles;
+mod public_search;
+mod qr_login;
 mod reactions;
+mod recording;
 mod search;
 mod setup;
 mod storage;
@@ -130,6 +135,20 @@ impl Application {
     }
 
     fn live_action(&self, ui: &MainWindow, action: live::Action) -> bool {
+        let changes_attachment_context = matches!(
+            &action,
+            live::Action::Show(false)
+                | live::Action::Open(_)
+                | live::Action::OpenAccountChat { .. }
+                | live::Action::OpenContact { .. }
+                | live::Action::ForumTopics(_)
+                | live::Action::ForumSelect(_, _)
+                | live::Action::SearchOpen(_, true)
+                | live::Action::OpenRecovery
+        );
+        if changes_attachment_context {
+            file_picker::reset(ui);
+        }
         let sent = !ui.get_auth_busy()
             && self
                 .worker
@@ -156,10 +175,12 @@ impl Application {
         if ui.get_auth_started() || ui.get_restart_required() || ui.get_setup_running() {
             return false;
         }
+        file_picker::reset(ui);
+        hide_qr(ui);
         self.worker.borrow_mut().take();
         self.notifications.invalidate();
         let scope = match &startup {
-            profiles::Startup::Temporary => None,
+            profiles::Startup::Temporary | profiles::Startup::TemporaryQr => None,
             profiles::Startup::Profile { alias, .. } => Some(alias.clone()),
         };
         let weak = ui.as_weak();
@@ -277,6 +298,11 @@ fn apply_settings(ui: &MainWindow, settings: &Settings) {
     ui.set_notification_previews(settings.notification_previews);
 }
 
+fn hide_qr(ui: &MainWindow) {
+    ui.set_qr_visible(false);
+    ui.set_qr_image(slint::Image::default());
+}
+
 fn update_auth(
     ui: &MainWindow,
     auth: &Mutex<Auth>,
@@ -298,6 +324,21 @@ fn update_auth(
     ui.set_connection(view.connection.into());
     ui.set_auth_busy(view.busy || view.auth == Auth::Closing);
     ui.set_auth_ready(view.auth == Auth::Ready);
+    ui.set_qr_can_request(view.auth == Auth::Phone && view.qr_available);
+    ui.set_qr_in_progress(view.auth == Auth::Qr);
+    if let Some(frame) = view.qr.filter(|frame| {
+        view.auth == Auth::Qr
+            && ui.get_capture_state() == 0
+            && frame.visible(std::time::Instant::now())
+    }) {
+        let image = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::clone_from_slice(
+            &frame.rgb, frame.side, frame.side,
+        );
+        ui.set_qr_image(slint::Image::from_rgb8(image));
+        ui.set_qr_visible(true);
+    } else {
+        hide_qr(ui);
+    }
     if view.auth == Auth::Ready {
         ui.set_profile_create(false);
     }
@@ -342,6 +383,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let network = setup::Network::parse(arguments)?;
     let ui = MainWindow::new()?;
     ui.set_test_network(network.is_test());
+    ui.set_qr_platform_supported(qr_login::PLATFORM_SUPPORTED);
+    ui.global::<LiveUi>()
+        .set_file_picker_supported(file_picker::SUPPORTED);
     if cfg!(windows) {
         ui.global::<LiveUi>().set_code_font("Consolas".into());
     } else if cfg!(target_os = "macos") {
@@ -513,6 +557,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     });
     connect!(on_toggle_capture, |app, ui| {
+        hide_qr(&ui);
+        live_ui::clear_public_lookup(&ui.global::<LiveUi>());
+        file_picker::invalidate(&ui.global::<LiveUi>());
         app.notifications.streamer(true);
         if let Some(worker) = app.worker.borrow().as_ref() {
             worker.set_streamer(true);
@@ -540,11 +587,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             worker.set_streamer(state != 0);
         }
         ui.set_capture_state(state);
+        ui.global::<LiveUi>().set_public_streamer(state != 0);
+        ui.global::<LiveUi>().set_file_picker_streamer(state != 0);
         ui.set_capture_status(badge.into());
         ui.set_status(warning.into());
     });
     let shortcut_ui = ui.as_weak();
     let notification_focus = app.notifications.clone();
+    let focus_app = Rc::downgrade(&app);
     let mut shortcut_modifiers = slint::winit_030::winit::keyboard::ModifiersState::empty();
     ui.window().on_winit_window_event(move |_, event| {
         use slint::winit_030::{
@@ -558,6 +608,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             WindowEvent::ModifiersChanged(modifiers) => shortcut_modifiers = modifiers.state(),
             WindowEvent::Focused(focused) => {
                 notification_focus.focused(*focused);
+                if let Some(app) = focus_app.upgrade()
+                    && let Some(worker) = app.worker.borrow().as_ref()
+                {
+                    let live = shortcut_ui.upgrade().is_some_and(|ui| ui.get_page() == 3);
+                    worker.recording_focus(*focused && live);
+                }
                 if !focused {
                     shortcut_modifiers = Default::default();
                 }
@@ -687,9 +743,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     );
+    connect!(on_begin_qr_auth, |app, ui| {
+        if ui.get_capture_state() == 0 {
+            app.start_session(&ui, profiles::Startup::TemporaryQr);
+        }
+    });
+    connect!(on_request_qr, |app, ui| {
+        if ui.get_qr_can_request() && !ui.get_auth_busy() && ui.get_capture_state() == 0 {
+            if app
+                .worker
+                .borrow()
+                .as_ref()
+                .is_some_and(tdlib::Worker::request_qr)
+            {
+                ui.set_auth_busy(true);
+                ui.set_auth_status("Waiting for Telegram to create a QR code…".into());
+            } else {
+                ui.set_auth_status(
+                    "QR sign-in is unavailable right now. Try again shortly.".into(),
+                );
+            }
+        }
+    });
     connect!(on_disconnect, |app, ui| {
         if let Some(worker) = app.worker.borrow().as_ref() {
             app.notifications.invalidate();
+            file_picker::reset(&ui);
+            hide_qr(&ui);
             worker.disconnect();
             ui.set_auth_busy(true);
             ui.set_auth_status("Disconnecting and releasing local data…".into());
@@ -717,6 +797,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .is_some_and(|worker| worker.send(tdlib::Command::Logout))
         {
             ui.set_auth_busy(true);
+            file_picker::reset(&ui);
             ui.set_auth_status("Waiting for Telegram to confirm logout…".into());
         } else {
             ui.set_auth_status("Could not queue logout. Try again shortly.".into());
@@ -724,6 +805,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     connect!(on_live_page, |app, ui, shown| {
         *app.visible.borrow_mut() = ReadReports::default();
+        if !shown && let Some(worker) = app.worker.borrow().as_ref() {
+            worker.recording_focus(false);
+        }
         app.live_action(&ui, live::Action::Show(shown));
     });
     let read_timer = register_live_actions(&ui, &app);
@@ -731,6 +815,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.window().on_close_requested(move || {
         if let Some(app) = close_app.upgrade() {
             app.notifications.preferences(false, false);
+            if let Some(worker) = app.worker.borrow().as_ref() {
+                worker.recording_focus(false);
+            }
         }
         slint::CloseRequestResponse::HideWindow
     });
@@ -787,6 +874,43 @@ fn register_live_actions(ui: &MainWindow, app: &Rc<Application>) -> slint::Timer
                     revision,
                     query: pane.get_catalog_input().chars().take(161).collect(),
                 },
+            );
+        }
+    });
+    live_callback!(on_public_open_panel, |app, ui, _pane| {
+        if ui.get_capture_state() == 0 {
+            app.live_action(&ui, Action::PublicSearch(public_search::Action::Open));
+        }
+    });
+    live_callback!(on_public_close_panel, |app, ui, _pane| {
+        app.live_action(&ui, Action::PublicSearch(public_search::Action::Close));
+    });
+    live_callback!(on_public_edit, |app, ui, _pane, revision| {
+        app.live_action(
+            &ui,
+            Action::PublicSearch(public_search::Action::Edit(revision)),
+        );
+    });
+    live_callback!(on_public_lookup, |app, ui, _pane, revision, input| {
+        if ui.get_capture_state() == 0 {
+            app.live_action(
+                &ui,
+                Action::PublicSearch(public_search::Action::Lookup {
+                    revision,
+                    input: if input.len() <= 80 {
+                        input.to_string()
+                    } else {
+                        String::new()
+                    },
+                }),
+            );
+        }
+    });
+    live_callback!(on_public_preview, |app, ui, _pane, revision| {
+        if ui.get_capture_state() == 0 {
+            app.live_action(
+                &ui,
+                Action::PublicSearch(public_search::Action::Preview(revision)),
             );
         }
     });
@@ -1068,6 +1192,9 @@ fn register_live_actions(ui: &MainWindow, app: &Rc<Application>) -> slint::Timer
         app.visible.borrow_mut().pending.clear();
         app.live_action(&ui, Action::SearchBack(key(pane.get_chat())));
     });
+    live_callback!(on_browse_file, |_app, ui, _pane| {
+        file_picker::browse(&ui);
+    });
     live_callback!(on_attach, |app, ui, pane, path| {
         let Some(destination) = live_ui::composer_destination(&pane) else {
             return;
@@ -1104,6 +1231,35 @@ fn register_live_actions(ui: &MainWindow, app: &Rc<Application>) -> slint::Timer
             },
         );
     });
+    live_callback!(on_record_voice, |app, ui, pane| {
+        if pane.get_focused()
+            && let Some(destination) = live_ui::composer_destination(&pane)
+        {
+            app.live_action(&ui, Action::RecordVoice(destination));
+        }
+    });
+    live_callback!(on_stop_voice_recording, |app, ui, pane| {
+        if let Some(destination) = live_ui::composer_destination(&pane) {
+            app.live_action(&ui, Action::StopVoiceRecording(destination));
+        }
+    });
+    live_callback!(on_prepare_audio, |app, ui, pane, path, voice| {
+        if let Some(destination) = live_ui::composer_destination(&pane) {
+            let kind = if voice {
+                syntragram_core::live::AudioKind::Voice
+            } else {
+                syntragram_core::live::AudioKind::Track
+            };
+            app.live_action(
+                &ui,
+                Action::PrepareAudio {
+                    destination,
+                    kind,
+                    path: std::path::PathBuf::from(path.as_str()),
+                },
+            );
+        }
+    });
     live_callback!(on_confirm_photo, |app, ui, pane| {
         if let Ok(token) = pane.get_send_photo_token().parse()
             && let Some(destination) = live_ui::composer_destination(&pane)
@@ -1112,6 +1268,18 @@ fn register_live_actions(ui: &MainWindow, app: &Rc<Application>) -> slint::Timer
             let action = if !pane.get_send_document_name().is_empty() {
                 Action::ConfirmDocument {
                     destination,
+                    token,
+                    caption,
+                }
+            } else if pane.get_send_audio_kind() != 0 {
+                let kind = if pane.get_send_audio_kind() == 2 {
+                    syntragram_core::live::AudioKind::Voice
+                } else {
+                    syntragram_core::live::AudioKind::Track
+                };
+                Action::ConfirmAudio {
+                    destination,
+                    kind,
                     token,
                     caption,
                 }
@@ -1156,6 +1324,20 @@ fn register_live_actions(ui: &MainWindow, app: &Rc<Application>) -> slint::Timer
     });
     live_callback!(on_stop_audio, |app, ui, _pane| {
         app.live_action(&ui, Action::StopAudio);
+    });
+    live_callback!(on_play_saved_video, |app, ui, pane| {
+        app.live_action(
+            &ui,
+            Action::PlayVideo(transfer::MediaKey {
+                chat: key(pane.get_chat()),
+                topic: (pane.get_forum_topic() > 0).then(|| pane.get_forum_topic()),
+                message: key(pane.get_selected()),
+                file: key(pane.get_selected_file_id()),
+            }),
+        );
+    });
+    live_callback!(on_stop_saved_video, |app, ui, _pane| {
+        app.live_action(&ui, Action::StopVideo);
     });
     live_callback!(on_view_image, |app, ui, pane| {
         app.live_action(
@@ -1204,6 +1386,9 @@ fn register_live_actions(ui: &MainWindow, app: &Rc<Application>) -> slint::Timer
                     .with_winit_window(|window| window.has_focus())
                     .unwrap_or(false);
             pane.set_focused(focused);
+            if let Some(worker) = app.worker.borrow().as_ref() {
+                worker.recording_focus(focused);
+            }
             if focused {
                 pane.set_read_probe(pane.get_read_probe().wrapping_add(1));
             }
