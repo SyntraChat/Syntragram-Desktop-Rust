@@ -90,11 +90,25 @@ Typing in **Find loaded chats** filters the current list locally. With a query e
 
 **Cancel search** or editing the query discards the old results, including replies that arrive later. Telegram may still finish an already submitted request. Syntragram keeps the query in the active session and does not log it. This search covers only chats known to the account. At the loaded catalog limit, opening a new match replaces the lowest-ranked cached chat other than the open conversation.
 
-### Preview a public group or channel
+### Preview, join or leave a public group or channel
 
-Choose **Public username** in Live, enter an exact Telegram username, and choose **Look up**. Syntragram verifies the active handle and shows the name and type of at most one ordinary public supergroup or channel. Choose **Preview** to request up to 20 recent messages. The sidebar shows eligible text only and keeps spoilers masked. Public lookup leaves the active conversation, scroll position, and draft in place. It does not join, mark messages as read, send, or download attachments.
+Choose **Public search** in Live. Enter at least three characters and select **Find name** to search Telegram’s public directory. Syntragram checks the first eight returned chat IDs in Telegram’s order, skips duplicates and unsupported chats, and shows qualifying groups and channels with their verified handles. Select a result to revalidate that handle and chat before revealing preview or membership controls.
 
-**Cancel**, editing the username, or leaving the current session discards stale results. Streamer mode clears and disables public lookup. Protected or restricted chats, forums, and other unsupported chat types are unavailable. Public lookup requires an exact handle and has no directory or fuzzy search.
+For a direct lookup, enter an exact handle and select **Username**. Pressing Enter searches by name unless the input starts with @. **Preview** requests up to 20 recent text messages, masks spoilers, and leaves the current conversation, scroll position, and draft in place. Preview alone does not join, mark messages as read, send, or download attachments.
+
+**Close**, editing the query, or leaving the current session discards stale results. Streamer mode clears and disables public search. Protected or restricted chats, forums, and other unsupported chat types are unavailable. There is no automatic search or result paging.
+
+When Telegram provides membership details, the lookup shows your role and the reported member count. Choose **Join** or **Leave**, then confirm in the separate row. Direct joins are available for eligible public groups and channels. Leave is available for regular members, and you must switch away if that conversation is active. Chats that require approval, administrator or owner departure, private or invite-only groups, and forums use other flows that Syntragram does not implement here.
+
+The app reports Telegram’s response without opening or writing to the chat. Membership changes leave local drafts and the original conversation in place. Closing the panel discards its results, but a confirmed request may still finish. After an error or timeout, look up the username again to check the current role. Syntragram never retries a membership change on its own.
+
+### Review a private invite
+
+Choose **Private invite** in Live and paste a Telegram link. Syntragram normalizes t.me / telegram.me links with **+** or **joinchat/** and Telegram’s **tg://join?invite=…** form. **Review invite** asks TDLib to check it, then clears the masked input. For eligible invites, the panel shows the chat name, type, member count when available, and whether Telegram requires approval.
+
+Use **Confirm Join** or **Confirm Request to Join** to continue. Telegram determines the final outcome. A sent request does not grant membership. If an error leaves the outcome uncertain, check the chat list before trying again. Known membership, expired links, paid links, guard-bot approvals, and temporary-access links have separate messages. The app never opens the invite in a browser or loads conversation history for the review.
+
+Syntragram keeps the link in memory for the current review and excludes it from app logs, settings, and drafts. Editing, closing, changing sessions, or enabling Streamer mode clears the review. A confirmation already submitted to Telegram may still finish after closing the panel.
 
 ### Start a private chat
 

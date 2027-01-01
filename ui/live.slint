@@ -3,6 +3,7 @@ import { Theme, Label, Action, Field, Avatar } from "widgets.slint";
 
 export struct LiveChatRow { id: string, title: string, initials: string, summary: string, unread: int, marked-unread: bool, pinned: bool }
 export struct ForwardDestination { id: string, title: string }
+export struct PublicChatRow { id: string, title: string, subtitle: string }
 export struct AccountChatRow { id: string, title: string }
 export struct ForumTopicRow { id: int, title: string, closed: bool }
 export struct LiveListRow { key: int, title: string }
@@ -41,6 +42,26 @@ export global LiveUi {
     in property <bool> chat-limit-reached;
     in-out property <string> catalog-input;
     in property <bool> catalog-pending;
+    in property <bool> invite-open;
+    in property <bool> invite-busy;
+    in-out property <int> invite-revision;
+    in property <int> invite-result-revision;
+    in-out property <string> invite-input;
+    in property <string> invite-title;
+    in property <string> invite-details;
+    in property <string> invite-status;
+    in property <string> invite-decision;
+    callback invite-open-panel();
+    callback invite-close-panel();
+    callback invite-edit(int);
+    callback invite-review(int);
+    callback invite-accept(int);
+    in property <string> public-membership;
+    in property <string> public-member-count;
+    in property <string> public-membership-action;
+    in property <bool> public-membership-confirming;
+    callback public-change-membership(int, bool);
+    callback public-cancel-membership(int);
     in property <bool> public-open;
     in property <bool> public-busy;
     in property <bool> public-throttled;
@@ -53,10 +74,13 @@ export global LiveUi {
     in property <string> public-chat-type;
     in property <string> public-status;
     in property <[string]> public-messages;
+    in property <[PublicChatRow]> public-results;
     callback public-open-panel();
     callback public-close-panel();
     callback public-edit(int);
     callback public-lookup(int, string);
+    callback public-discover(int, string);
+    callback public-select(int, int, string);
     callback public-preview(int);
     in property <bool> account-search-open;
     in property <bool> account-search-busy;
@@ -425,13 +449,77 @@ component ConversationSearch inherits Rectangle {
     }
 }
 
+component InviteReview inherits Rectangle {
+    background: Theme.panel;
+    property <bool> edited;
+    property <bool> current: LiveUi.invite-revision == LiveUi.invite-result-revision;
+    function review() {
+        if !LiveUi.invite-busy && !LiveUi.public-streamer && LiveUi.invite-input != "" {
+            LiveUi.invite-revision += 1;
+            LiveUi.invite-review(LiveUi.invite-revision);
+            root.edited = false;
+        }
+    }
+    VerticalLayout {
+        padding: 12px;
+        spacing: 7px;
+        alignment: start;
+        Label { text: "Private invite"; font-weight: 700; }
+        Field {
+            height: 40px;
+            placeholder: "Paste invite link";
+            value <=> LiveUi.invite-input;
+            secret: true;
+            enabled: !LiveUi.invite-busy;
+            changed-text(_) => {
+                if !root.edited {
+                    root.edited = true;
+                    LiveUi.invite-revision += 1;
+                    LiveUi.invite-edit(LiveUi.invite-revision);
+                }
+            }
+            submitted(_) => { root.review(); }
+        }
+        HorizontalLayout {
+            height: 36px;
+            spacing: 5px;
+            Action {
+                label: "Review invite";
+                enabled: !LiveUi.invite-busy && LiveUi.invite-input != "";
+                clicked => { root.review(); }
+            }
+            Action { label: "Close"; clicked => { LiveUi.invite-close-panel(); } }
+        }
+        if root.current && LiveUi.invite-title != "" : Label {
+            text: LiveUi.invite-title; wrap: word-wrap; font-weight: 700;
+        }
+        if root.current && LiveUi.invite-details != "" : Label {
+            text: LiveUi.invite-details; wrap: word-wrap; color: Theme.muted;
+        }
+        Label {
+            text: root.current && LiveUi.invite-status != "" ? LiveUi.invite-status : "Paste a Telegram invite link to review.";
+            wrap: word-wrap;
+        }
+        if root.current && LiveUi.invite-decision != "" : Action {
+            label: LiveUi.invite-decision;
+            enabled: !LiveUi.invite-busy;
+            strong: true;
+            clicked => { LiveUi.invite-accept(LiveUi.invite-revision); }
+        }
+    }
+}
+
 component PublicLookup inherits Rectangle {
     background: Theme.panel;
     property <bool> current: LiveUi.public-result-revision == LiveUi.public-query-revision;
-    function lookup() {
+    function lookup(by-name: bool) {
         if !LiveUi.public-busy && !LiveUi.public-throttled && !LiveUi.public-streamer {
             LiveUi.public-query-revision += 1;
-            LiveUi.public-lookup(LiveUi.public-query-revision, LiveUi.public-query);
+            if by-name {
+                LiveUi.public-discover(LiveUi.public-query-revision, LiveUi.public-query);
+            } else {
+                LiveUi.public-lookup(LiveUi.public-query-revision, LiveUi.public-query);
+            }
         }
     }
 
@@ -440,27 +528,53 @@ component PublicLookup inherits Rectangle {
         Label { text: "Public lookup"; font-weight: 700; }
         Field {
             height: 37px;
-            placeholder: "@username";
+            placeholder: "Name or @username";
             value <=> LiveUi.public-query;
             changed-text(_) => {
                 LiveUi.public-query-revision += 1;
                 LiveUi.public-edit(LiveUi.public-query-revision);
             }
-            submitted(_) => { root.lookup(); }
+            submitted(_) => { root.lookup(!LiveUi.public-query.starts-with("@")); }
         }
         HorizontalLayout {
             spacing: 5px;
             Action {
-                label: "Look up";
+                label: "Find name";
                 enabled: LiveUi.public-query != "" && !LiveUi.public-busy && !LiveUi.public-throttled;
-                clicked => { root.lookup(); }
+                clicked => { root.lookup(true); }
             }
-            Action { label: "Cancel"; clicked => { LiveUi.public-close-panel(); } }
+            Action {
+                label: "Username";
+                enabled: LiveUi.public-query != "" && !LiveUi.public-busy && !LiveUi.public-throttled;
+                clicked => { root.lookup(false); }
+            }
+            Action { label: "Close"; clicked => { LiveUi.public-close-panel(); } }
         }
         Label {
             text: LiveUi.public-throttled ? "Telegram limited requests. Wait before retrying."
-                : root.current ? LiveUi.public-status : "Enter an exact public username.";
+                : root.current ? LiveUi.public-status : "Enter a name or an exact @username.";
             color: Theme.muted; wrap: word-wrap;
+        }
+        if root.current && LiveUi.public-results.length > 0 : ScrollView {
+            horizontal-scrollbar-policy: always-off;
+            vertical-stretch: 1;
+            VerticalLayout {
+                width: parent.width;
+                alignment: start;
+                spacing: 5px;
+                for result in LiveUi.public-results : VerticalLayout {
+                    spacing: 2px;
+                    Action {
+                        label: result.title;
+                        enabled: !LiveUi.public-busy && !LiveUi.public-throttled;
+                        clicked => {
+                            LiveUi.public-select(LiveUi.public-query-revision, LiveUi.public-query-revision + 1, result.id);
+                            LiveUi.public-query-revision += 1;
+                        }
+                    }
+                    Label { text: result.subtitle; color: Theme.muted; wrap: word-wrap; }
+                }
+            }
         }
         if root.current && LiveUi.public-handle != "" : Label {
             text: LiveUi.public-title;
@@ -471,10 +585,38 @@ component PublicLookup inherits Rectangle {
             text: LiveUi.public-handle + " · " + LiveUi.public-chat-type;
             color: Theme.muted; wrap: word-wrap;
         }
-        if root.current && LiveUi.public-handle != "" : Action {
-            label: "Preview";
-            enabled: !LiveUi.public-busy && !LiveUi.public-throttled;
-            clicked => { LiveUi.public-preview(LiveUi.public-query-revision); }
+        if root.current && LiveUi.public-membership != "" : Label {
+            text: LiveUi.public-membership;
+            color: Theme.muted; wrap: word-wrap;
+        }
+        if root.current && LiveUi.public-member-count != "" : Label {
+            text: LiveUi.public-member-count;
+            color: Theme.muted; wrap: word-wrap;
+        }
+        if root.current && LiveUi.public-handle != "" : HorizontalLayout {
+            spacing: 5px;
+            Action {
+                label: "Preview";
+                enabled: !LiveUi.public-busy && !LiveUi.public-throttled && !LiveUi.public-membership-confirming;
+                clicked => { LiveUi.public-preview(LiveUi.public-query-revision); }
+            }
+            if LiveUi.public-membership-action != "" : Action {
+                label: LiveUi.public-membership-action;
+                enabled: !LiveUi.public-busy && !LiveUi.public-throttled && !LiveUi.public-membership-confirming;
+                clicked => { LiveUi.public-change-membership(LiveUi.public-query-revision, false); }
+            }
+        }
+        if root.current && LiveUi.public-membership-confirming : HorizontalLayout {
+            spacing: 5px;
+            Action {
+                label: "Confirm " + LiveUi.public-membership-action;
+                enabled: !LiveUi.public-busy && !LiveUi.public-throttled;
+                clicked => { LiveUi.public-change-membership(LiveUi.public-query-revision, true); }
+            }
+            Action {
+                label: "Back";
+                clicked => { LiveUi.public-cancel-membership(LiveUi.public-query-revision); }
+            }
         }
         if root.current && LiveUi.public-messages.length > 0 : ScrollView {
             horizontal-scrollbar-policy: always-off;
@@ -563,7 +705,7 @@ export component LivePanel inherits Rectangle {
             width: 226px;
             background: Theme.panel;
             Rectangle {
-                visible: !LiveUi.public-open || LiveUi.public-streamer;
+                visible: (!LiveUi.public-open && !LiveUi.invite-open) || LiveUi.public-streamer;
                 width: parent.width; height: parent.height;
                 VerticalLayout {
                 padding: 12px;
@@ -584,8 +726,12 @@ export component LivePanel inherits Rectangle {
                     }
                 }
                 if !LiveUi.contacts-open && !LiveUi.public-streamer : Action {
-                    label: "Public username";
+                    label: "Public search";
                     clicked => { LiveUi.public-open-panel(); }
+                }
+                if !LiveUi.contacts-open && !LiveUi.public-streamer : Action {
+                    label: "Private invite";
+                    clicked => { LiveUi.invite-open-panel(); }
                 }
                 if LiveUi.contacts-open : VerticalLayout {
                     vertical-stretch: 1;
@@ -728,6 +874,9 @@ export component LivePanel inherits Rectangle {
                     clicked => { LiveUi.load-chats(); }
                 }
                 }
+            }
+            if LiveUi.invite-open && !LiveUi.public-streamer : InviteReview {
+                width: parent.width; height: parent.height;
             }
             if LiveUi.public-open && !LiveUi.public-streamer : PublicLookup {
                 width: parent.width; height: parent.height;

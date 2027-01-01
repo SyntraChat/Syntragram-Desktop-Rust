@@ -7,6 +7,7 @@ mod file_io;
 mod file_picker;
 mod forum;
 mod forwarding;
+mod invite;
 mod live;
 mod live_ui;
 mod notifications;
@@ -559,6 +560,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     connect!(on_toggle_capture, |app, ui| {
         hide_qr(&ui);
         live_ui::clear_public_lookup(&ui.global::<LiveUi>());
+        live_ui::clear_invite(&ui.global::<LiveUi>());
         file_picker::invalidate(&ui.global::<LiveUi>());
         app.notifications.streamer(true);
         if let Some(worker) = app.worker.borrow().as_ref() {
@@ -877,6 +879,37 @@ fn register_live_actions(ui: &MainWindow, app: &Rc<Application>) -> slint::Timer
             );
         }
     });
+    live_callback!(on_invite_open_panel, |app, ui, _pane| {
+        if ui.get_capture_state() == 0 {
+            app.live_action(&ui, Action::Invite(invite::Action::Open));
+        }
+    });
+    live_callback!(on_invite_close_panel, |app, ui, pane| {
+        live_ui::clear_invite(&pane);
+        app.live_action(&ui, Action::Invite(invite::Action::Close));
+    });
+    live_callback!(on_invite_edit, |app, ui, _pane, revision| {
+        app.live_action(&ui, Action::Invite(invite::Action::Edit(revision)));
+    });
+    live_callback!(on_invite_review, |app, ui, pane, revision| {
+        if ui.get_capture_state() == 0 {
+            let input = pane.get_invite_input();
+            let link = invite::Link::parse(input.as_str());
+            if app.live_action(&ui, Action::Invite(invite::Action::Review(revision, link))) {
+                pane.set_invite_input("".into());
+            } else {
+                pane.set_invite_result_revision(revision);
+                pane.set_invite_status("Telegram is busy. Try reviewing again.".into());
+            }
+        } else {
+            pane.set_invite_input("".into());
+        }
+    });
+    live_callback!(on_invite_accept, |app, ui, _pane, revision| {
+        if ui.get_capture_state() == 0 {
+            app.live_action(&ui, Action::Invite(invite::Action::Accept(revision)));
+        }
+    });
     live_callback!(on_public_open_panel, |app, ui, _pane| {
         if ui.get_capture_state() == 0 {
             app.live_action(&ui, Action::PublicSearch(public_search::Action::Open));
@@ -905,6 +938,49 @@ fn register_live_actions(ui: &MainWindow, app: &Rc<Application>) -> slint::Timer
                 }),
             );
         }
+    });
+    live_callback!(on_public_discover, |app, ui, _pane, revision, input| {
+        if ui.get_capture_state() == 0 {
+            app.live_action(
+                &ui,
+                Action::PublicSearch(public_search::Action::Discover {
+                    revision,
+                    input: if input.len() <= 128 {
+                        input.to_string()
+                    } else {
+                        String::new()
+                    },
+                }),
+            );
+        }
+    });
+    live_callback!(
+        on_public_select,
+        |app, ui, _pane, revision, next_revision, chat| {
+            if ui.get_capture_state() == 0
+                && let Ok(chat) = chat.parse()
+            {
+                app.live_action(
+                    &ui,
+                    Action::PublicSearch(public_search::Action::Select {
+                        revision,
+                        next_revision,
+                        chat,
+                    }),
+                );
+            }
+        }
+    );
+    live_callback!(
+        on_public_change_membership,
+        |app, ui, _pane, revision, confirm| {
+            if ui.get_capture_state() == 0 {
+                app.live_action(&ui, Action::PublicMembership { revision, confirm });
+            }
+        }
+    );
+    live_callback!(on_public_cancel_membership, |app, ui, _pane, revision| {
+        app.live_action(&ui, Action::CancelPublicMembership(revision));
     });
     live_callback!(on_public_preview, |app, ui, _pane, revision| {
         if ui.get_capture_state() == 0 {

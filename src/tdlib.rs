@@ -638,6 +638,23 @@ fn run(
                     Command::Live(action) => {
                         if state.auth == Auth::Ready {
                             if matches!(
+                                action,
+                                live::Action::Invite(
+                                    crate::invite::Action::Review(..)
+                                        | crate::invite::Action::Accept(_)
+                                )
+                            ) && (state.connection != "Online" || logout_deadline.is_some())
+                            {
+                                live_state.invite_offline();
+                                continue;
+                            }
+                            if matches!(action, live::Action::PublicMembership { .. })
+                                && state.connection != "Online"
+                            {
+                                live_state.public_membership_offline();
+                                continue;
+                            }
+                            if matches!(
                                 &action,
                                 live::Action::Send { .. }
                                     | live::Action::Attach { .. }
@@ -1192,10 +1209,32 @@ mod tests {
             assert!(worker.record_draft(CHAT, "Unsent synthetic original draft"));
             action(Action::PublicSearch(Public::Open));
             until_view(&|view| view.live.public_search.open());
-            action(Action::PublicSearch(Public::Lookup {
-                revision: 8,
-                input: "@Fixture_Observatory".into(),
-            }));
+            if std::env::var_os("SYNTRAGRAM_FIXTURE_PUBLIC_DIRECTORY").is_some() {
+                action(Action::PublicSearch(Public::Discover {
+                    revision: 7,
+                    input: "Synthetic observatory".into(),
+                }));
+                let listed = until_view(&|view| {
+                    !view.live.public_search.busy && !view.live.public_search.results.is_empty()
+                });
+                assert_eq!(listed.live.public_search.results.len(), 1);
+                assert_eq!(
+                    listed.live.public_search.results[0].handle,
+                    "fixture_observatory"
+                );
+                assert!(listed.live.public_search.history.is_none());
+                assert_eq!(listed.live.active.as_ref().unwrap().id, CHAT);
+                action(Action::PublicSearch(Public::Select {
+                    revision: 7,
+                    next_revision: 8,
+                    chat: -8001,
+                }));
+            } else {
+                action(Action::PublicSearch(Public::Lookup {
+                    revision: 8,
+                    input: "@Fixture_Observatory".into(),
+                }));
+            }
             let result = until_view(&|view| !view.live.public_search.handle.is_empty());
             assert_eq!(result.live.public_search.handle, "@fixture_observatory");
             assert_eq!(result.live.public_search.title, "Synthetic Observatory");
@@ -1219,7 +1258,41 @@ mod tests {
                 preview.live.initial_history_epoch,
                 result.live.initial_history_epoch
             );
-            let before_streamer = preview.live.public_search.clone();
+            let before_streamer = if std::env::var_os("SYNTRAGRAM_FIXTURE_PUBLIC_MEMBERSHIP")
+                .is_some()
+            {
+                use crate::public_search::Change;
+                let click =
+                    |revision, confirm| action(Action::PublicMembership { revision, confirm });
+                click(8, true);
+                click(8, false);
+                let pending = until_view(&|view| view.live.public_search.confirming);
+                assert_eq!(pending.live.public_search.role, "Not a member");
+                assert_eq!(pending.live.public_search.member_count, Some(42));
+                action(Action::CancelPublicMembership(8));
+                until_view(&|view| view.live.public_search.status.contains("cancelled"));
+                click(8, false);
+                until_view(&|view| view.live.public_search.confirming);
+                click(8, true);
+                let joined =
+                    until_view(&|view| view.live.public_search.status.starts_with("Joined."));
+                assert_eq!(joined.live.public_search.role, "Member");
+                assert_eq!(joined.live.active.as_ref().unwrap().id, CHAT);
+                action(Action::PublicSearch(Public::Lookup {
+                    revision: 9,
+                    input: "@Fixture_Observatory".into(),
+                }));
+                until_view(&|view| view.live.public_search.change == Some(Change::Leave));
+                click(9, false);
+                until_view(&|view| view.live.public_search.confirming);
+                click(9, true);
+                let left = until_view(&|view| view.live.public_search.status.starts_with("Left"));
+                assert_eq!(left.live.public_search.role, "Not a member");
+                assert_eq!(left.live.active.as_ref().unwrap().id, CHAT);
+                left.live.public_search.clone()
+            } else {
+                preview.live.public_search.clone()
+            };
             worker.set_streamer(true);
             let after = until_view(&|view| {
                 !view.live.public_search.open()
@@ -1234,6 +1307,61 @@ mod tests {
             worker.set_streamer(false);
             assert!(!before_streamer.open());
             assert_eq!(after.live.active.as_ref().unwrap().id, CHAT);
+        }
+
+        if std::env::var_os("SYNTRAGRAM_FIXTURE_INVITE").is_some() {
+            use crate::invite::{Action as Invite, Decision, Link};
+            action(Action::Invite(Invite::Open));
+            until_view(&|view| view.live.invite.open());
+            assert!(worker.record_draft(CHAT, "Draft preserved during invite review"));
+            let review = |revision, input| {
+                action(Action::Invite(Invite::Review(revision, Link::parse(input))))
+            };
+            review(30, "tg://join?invite=Offline_Approval_Invite");
+            let approval = until_view(&|view| view.live.invite.decision == Some(Decision::Request));
+            assert_eq!(approval.live.invite.title, "Synthetic Approval Group");
+            assert_eq!(approval.live.active.as_ref().unwrap().id, CHAT);
+            action(Action::Invite(Invite::Accept(29)));
+            action(Action::Invite(Invite::Accept(30)));
+            let requested =
+                until_view(&|view| view.live.invite.status.starts_with("Request sent."));
+            assert!(requested.live.invite.decision.is_none());
+            assert_eq!(requested.live.active.as_ref().unwrap().id, CHAT);
+            review(31, "https://telegram.me/joinchat/Offline_Direct_Invite");
+            until_view(&|view| view.live.invite.decision == Some(Decision::Join));
+            action(Action::Invite(Invite::Accept(31)));
+            let joined = until_view(&|view| view.live.invite.status.starts_with("Joined."));
+            assert_eq!(joined.live.active.as_ref().unwrap().id, CHAT);
+            review(32, "t.me/+Offline_Member_Invite");
+            let known = until_view(&|view| view.live.invite.status.contains("already belong"));
+            assert!(known.live.invite.title.is_empty());
+            assert!(known.live.invite.decision.is_none());
+            review(33, "https://t.me/+Offline_Expired_Invite");
+            let expired =
+                until_view(&|view| view.live.invite.revision == 33 && !view.live.invite.busy);
+            assert!(
+                expired.live.invite.status.contains("expired"),
+                "unexpected expired-invite status: {}",
+                expired.live.invite.status
+            );
+            review(34, "https://t.me/+Offline_Direct_Invite");
+            let before_streamer =
+                until_view(&|view| view.live.invite.decision == Some(Decision::Join));
+            worker.set_streamer(true);
+            action(Action::Invite(Invite::Accept(34)));
+            let hidden = until_view(&|view| {
+                !view.live.invite.open()
+                    && view
+                        .live
+                        .drafts
+                        .saved
+                        .as_ref()
+                        .and_then(|drafts| drafts.get(&CHAT.into()))
+                        .is_some_and(|text| text == "Draft preserved during invite review")
+            });
+            assert_eq!(hidden.live.active.as_ref().unwrap().id, CHAT);
+            assert!(!before_streamer.live.invite.open());
+            worker.set_streamer(false);
         }
 
         action(Action::ShowContacts(true));

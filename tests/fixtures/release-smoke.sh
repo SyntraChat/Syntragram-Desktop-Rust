@@ -55,6 +55,15 @@ fi
 if [ "${SYNTRAGRAM_SMOKE_PUBLIC_LOOKUP:-}" = 1 ]; then
     export SYNTRAGRAM_FIXTURE_PUBLIC_LOOKUP=1
 fi
+if [ "${SYNTRAGRAM_SMOKE_PUBLIC_MEMBERSHIP:-}" = 1 ]; then
+    export SYNTRAGRAM_FIXTURE_PUBLIC_LOOKUP=1 SYNTRAGRAM_FIXTURE_PUBLIC_MEMBERSHIP=1
+fi
+if [ "${SYNTRAGRAM_SMOKE_PUBLIC_DIRECTORY:-}" = 1 ]; then
+    export SYNTRAGRAM_FIXTURE_PUBLIC_LOOKUP=1 SYNTRAGRAM_FIXTURE_PUBLIC_MEMBERSHIP=1 SYNTRAGRAM_FIXTURE_PUBLIC_DIRECTORY=1
+fi
+if [ "${SYNTRAGRAM_SMOKE_INVITE:-}" = 1 ]; then
+    export SYNTRAGRAM_FIXTURE_INVITE=1
+fi
 cargo test --locked --offline --bin syntragram tdlib::tests::release_fixture_round_trip \
     -- --ignored --exact --nocapture
 if [ "${SYNTRAGRAM_SMOKE_RECORDING:-}" = 1 ]; then

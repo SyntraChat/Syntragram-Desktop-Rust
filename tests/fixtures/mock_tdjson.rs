@@ -251,13 +251,72 @@ fn synthetic_qr(token: &str) {
     }}));
 }
 
+static PUBLIC_MEMBER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
     let request: Value =
         serde_json::from_slice(unsafe { CStr::from_ptr(bytes) }.to_bytes()).unwrap();
     let mut reply = json!({"@type":"ok"});
     match request["@type"].as_str().unwrap_or("") {
-        "openChat" | "joinChat" | "viewMessages" | "sendMessage" if request["chat_id"] == -8001 => {
+        "checkChatInviteLink" if std::env::var_os("SYNTRAGRAM_FIXTURE_INVITE").is_some() => {
+            let link = request["invite_link"].as_str().unwrap_or_default();
+            let (title, approval, chat) = match link {
+                "https://t.me/+Offline_Approval_Invite" => ("Synthetic Approval Group", true, 0),
+                "https://t.me/+Offline_Direct_Invite" => ("Synthetic Direct Group", false, 0),
+                "https://t.me/+Offline_Member_Invite" => ("Synthetic Known Group", false, -9002),
+                "https://t.me/+Offline_Expired_Invite" => {
+                    eprintln!("Offline fixture returned an expired invite.");
+                    reply = json!({"@type":"error","code":400,"message":"INVITE_HASH_EXPIRED"});
+                    reply["@extra"] = request["@extra"].clone();
+                    event(reply);
+                    return;
+                }
+                _ => panic!("Unsupported synthetic invite fixture"),
+            };
+            reply = json!({"@type":"chatInviteLinkInfo","chat_id":chat,"accessible_for":0,
+                "title":title,"type":{"@type":"inviteLinkChatTypeSupergroup"},"member_count":17,
+                "subscription_info":null,"creates_join_request":approval});
+        }
+        "joinChatByInviteLink" if std::env::var_os("SYNTRAGRAM_FIXTURE_INVITE").is_some() => {
+            use std::sync::atomic::{AtomicBool,Ordering};
+            static DIRECT: AtomicBool = AtomicBool::new(false);
+            static APPROVAL: AtomicBool = AtomicBool::new(false);
+            reply = match request["invite_link"].as_str().unwrap_or_default() {
+                "https://t.me/+Offline_Direct_Invite" => {
+                    assert!(!DIRECT.swap(true,Ordering::SeqCst));
+                    json!({"@type":"chatJoinResultSuccess","chat_id":-9002})
+                }
+                "https://t.me/+Offline_Approval_Invite" => {
+                    assert!(!APPROVAL.swap(true,Ordering::SeqCst));
+                    json!({"@type":"chatJoinResultRequestSent"})
+                }
+                _ => panic!("Unexpected synthetic invite acceptance"),
+            };
+        }
+        "getChat" if request["chat_id"] == -9002 => {
+            reply = json!({"@type":"chat","id":-9002,
+                "type":{"@type":"chatTypeSupergroup","supergroup_id":9002,"is_channel":false},
+                "has_protected_content":true,"title":"Fixture protected membership"});
+        }
+        "getSupergroup" if request["supergroup_id"] == 9002 => {
+            reply = json!({"@type":"supergroup","id":9002,"status":{"@type":"chatMemberStatusMember"}});
+        }
+        "openChat" | "viewMessages" | "getChatHistory" if request["chat_id"] == -9002 => {
+            panic!("Invite review must never open or read the invite chat");
+        }
+
+        "joinChat" | "leaveChat" if request["chat_id"] == -8001
+            && std::env::var_os("SYNTRAGRAM_FIXTURE_PUBLIC_MEMBERSHIP").is_some() =>
+        {
+            use std::sync::atomic::Ordering;
+            let joining = request["@type"] == "joinChat";
+            assert_ne!(PUBLIC_MEMBER.swap(joining, Ordering::SeqCst), joining);
+            if joining {
+                reply = json!({"@type":"chatJoinResultSuccess","chat_id":-8001});
+            }
+        }
+        "openChat" | "joinChat" | "leaveChat" | "viewMessages" | "sendMessage" if request["chat_id"] == -8001 => {
             panic!("The public preview must not open, join, mark or write to the public chat.");
         }
         "getOption" => reply = json!({"@type":"optionValueString","value":"1.8.72"}),
@@ -471,6 +530,18 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
         "getScopeNotificationSettings" => {
             reply = json!({"@type":"scopeNotificationSettings","mute_for":0,"show_preview":true});
         }
+        "searchPublicChats" if std::env::var_os("SYNTRAGRAM_FIXTURE_PUBLIC_DIRECTORY").is_some() => {
+            assert_eq!(request["query"], "Synthetic observatory");
+            assert!(request["type_filter"].is_null());
+            reply = json!({"@type":"chats","total_count":3,"chat_ids":[-8002,-8001,-8001]});
+        }
+        "getChat" if matches!(request["chat_id"].as_i64(), Some(-8001 | -8002)) => {
+            let chat = request["chat_id"].as_i64().unwrap();
+            reply = json!({"@type":"chat","id":chat,
+                "title":if chat == -8001 {"Synthetic Observatory"} else {"Protected fixture result"},
+                "type":{"@type":"chatTypeSupergroup","supergroup_id":-chat,"is_channel":true},
+                "has_protected_content":chat == -8002,"view_as_topics":false});
+        }
         "searchPublicChat" if std::env::var_os("SYNTRAGRAM_FIXTURE_PUBLIC_LOOKUP").is_some() => {
             assert_eq!(request["username"], "fixture_observatory");
             reply = json!({"@type":"chat","id":-8001,"title":"Synthetic Observatory",
@@ -478,9 +549,11 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
                 "has_protected_content":false,"view_as_topics":false});
         }
         "getSupergroup" if request["supergroup_id"] == 8001 => {
+            let member = PUBLIC_MEMBER.load(std::sync::atomic::Ordering::SeqCst);
             reply = json!({"@type":"supergroup","id":8001,"is_channel":true,"is_forum":false,
                 "is_broadcast_group":false,"is_direct_messages_group":false,"restriction_info":null,
-                "status":{"@type":"chatMemberStatusLeft"},
+                "status":{"@type":if member {"chatMemberStatusMember"} else {"chatMemberStatusLeft"}},
+                "join_by_request":false,"member_count":42,
                 "usernames":{"active_usernames":["Fixture_Observatory"]}});
         }
         "getChatHistory" if request["chat_id"] == -8001 => {

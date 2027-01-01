@@ -1,6 +1,6 @@
 use crate::{
-    account_search, composer, contacts, drafts, forum, forwarding, pins, public_search, reactions,
-    search, transfer,
+    account_search, composer, contacts, drafts, forum, forwarding, invite, pins, public_search,
+    reactions, search, transfer,
 };
 use serde_json::{Value, json};
 use std::{
@@ -37,6 +37,12 @@ pub enum Action {
     },
     CloseAccountSearch,
     PublicSearch(public_search::Action),
+    Invite(invite::Action),
+    PublicMembership {
+        revision: i32,
+        confirm: bool,
+    },
+    CancelPublicMembership(i32),
     ShowContacts(bool),
     FindContacts(String),
     OpenContact {
@@ -187,6 +193,7 @@ pub struct View {
     pub catalog_filtering: bool,
     pub account_search: account_search::View,
     pub public_search: public_search::View,
+    pub invite: invite::View,
     pub contacts: contacts::View,
     pub forum: ForumView,
     pub active: Option<Chat>,
@@ -237,6 +244,7 @@ enum Request {
     AccountQuery(u64),
     AccountChat(u64, i64),
     Public(public_search::Request),
+    Invite(invite::Request),
     Contacts(contacts::Request),
     RecoveryChat(u64, i64),
     RecoveryTopic {
@@ -280,6 +288,7 @@ pub struct Live {
     catalog_revision: u64,
     account_search: account_search::Search,
     public_search: public_search::Search,
+    invite: invite::Panel,
     contacts: contacts::Picker,
     users: BTreeMap<i64, UserSummary>,
     history: History,
@@ -393,6 +402,7 @@ impl Live {
 
     pub fn audio_privacy(&mut self, privacy: Arc<crate::playback::Privacy>) {
         self.public_search.set_privacy(privacy.clone());
+        self.invite.set_privacy(privacy.clone());
         self.transfer.audio_privacy(privacy);
     }
 
@@ -402,6 +412,7 @@ impl Live {
 
     pub fn stop_audio(&mut self) {
         self.public_search.close();
+        self.invite.close();
         self.transfer.discard_recording();
         self.transfer.stop_audio(true);
         self.transfer.stop_video(true);
@@ -409,6 +420,7 @@ impl Live {
 
     pub fn stop_audio_for_disconnect(&mut self) {
         self.public_search.close();
+        self.invite.close();
         self.transfer.discard_recording();
         self.transfer.stop_audio(false);
         self.transfer.stop_video(false);
@@ -612,6 +624,7 @@ impl Live {
             catalog_filtering: !self.catalog_query.is_empty(),
             account_search: self.account_search.view(),
             public_search: self.public_search.view(),
+            invite: self.invite.view(),
             contacts: self.contacts.view(),
             forum: self.forum_view(),
             active: self.catalog.0.get(&self.history.chat).cloned(),
@@ -905,6 +918,7 @@ impl Live {
 
     fn reset_topic_history(&mut self, topic: Option<i32>) {
         self.public_search.close();
+        self.invite.close();
         self.transfer.discard_preparation();
         self.history.open(self.history.chat);
         self.history.forum_topic = topic;
@@ -1419,6 +1433,31 @@ impl Live {
         self.dirty = true;
     }
 
+    pub fn public_membership_offline(&mut self) {
+        self.public_search.membership_offline();
+        self.dirty = true;
+    }
+
+    pub fn invite_offline(&mut self) {
+        self.invite.offline();
+        self.dirty = true;
+    }
+
+    fn submit_invite(
+        &mut self,
+        request: Option<(invite::Request, Value)>,
+        send: &mut impl FnMut(Value) -> u64,
+    ) {
+        if let Some((request, body)) = request
+            && !self.submit(body, Request::Invite(request), send)
+        {
+            self.invite.failed(
+                request,
+                "Telegram requests are busy. Review the invite again.",
+            );
+        }
+    }
+
     fn submit_public(
         &mut self,
         request: Option<(public_search::Request, Value)>,
@@ -1449,10 +1488,35 @@ impl Live {
         if !self.shown && !matches!(action, Action::Send { .. }) {
             return;
         }
+        if let Action::Invite(action) = action {
+            if matches!(action, invite::Action::Open) {
+                self.public_search.close();
+            }
+            let request = self.invite.action(action);
+            self.submit_invite(request, send);
+            return;
+        }
         if let Action::PublicSearch(action) = action {
+            if matches!(action, public_search::Action::Open) {
+                self.invite.close();
+            }
             let request = self.public_search.action(action);
             self.submit_public(request, send);
             return;
+        }
+        match action {
+            Action::PublicMembership { revision, confirm } => {
+                let request = self
+                    .public_search
+                    .membership(revision, confirm, self.history.chat);
+                self.submit_public(request, send);
+                return;
+            }
+            Action::CancelPublicMembership(revision) => {
+                self.public_search.cancel_confirmation(revision);
+                return;
+            }
+            _ => {}
         }
         let active = self.history.chat;
         let generation = self.history.generation;
@@ -1504,7 +1568,11 @@ impl Live {
             _ => drafts::Media::Video,
         };
         match action {
-            Action::Show(_) | Action::PublicSearch(_) => unreachable!(),
+            Action::Show(_)
+            | Action::PublicSearch(_)
+            | Action::Invite(_)
+            | Action::PublicMembership { .. }
+            | Action::CancelPublicMembership(_) => unreachable!(),
             Action::SearchOpen(chat, open) if chat == active && chat != 0 => {
                 if open {
                     self.reaction_panel.close();
@@ -2144,7 +2212,7 @@ impl Live {
     }
 
     pub fn timeout(&mut self, now: Instant) {
-        self.dirty |= self.public_search.tick(now);
+        self.dirty |= self.public_search.tick(now) | self.invite.tick(now);
         if self.write.as_ref().is_some_and(|write| now >= write.until) {
             self.finish_write(composer::Outcome::Unconfirmed);
         }
@@ -2170,6 +2238,7 @@ impl Live {
                 }
                 match request {
                     Request::Contacts(request) => self.contacts.timeout(*request),
+                    Request::Invite(request) => self.invite.failed(*request, "Telegram did not respond. Review the invite again."),
                     Request::Public(request) => self.public_search.failed(*request, "Public lookup timed out. Try again when Telegram reconnects."),
                     Request::AccountQuery(token) if self.account_search.accepts(*token) => {
                         self.account_search.querying = false;
@@ -2535,6 +2604,10 @@ impl Live {
             return;
         }
         match req {
+            Request::Invite(request) => {
+                let request = self.invite.response(request, v);
+                self.submit_invite(request, send);
+            }
             Request::Public(request) => {
                 let request = self.public_search.response(request, v);
                 self.submit_public(request, send);

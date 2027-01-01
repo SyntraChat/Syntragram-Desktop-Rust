@@ -84,6 +84,18 @@ fn view_destination(view: &live::View) -> Option<crate::drafts::Destination> {
     )
 }
 
+pub fn clear_invite(live: &LiveUi) {
+    if live.get_invite_open() {
+        live.set_invite_revision(live.get_invite_revision().wrapping_add(1));
+    }
+    live.set_invite_open(false);
+    live.set_invite_input("".into());
+    live.set_invite_title("".into());
+    live.set_invite_details("".into());
+    live.set_invite_status("".into());
+    live.set_invite_decision("".into());
+}
+
 pub fn clear_public_lookup(live: &LiveUi) {
     let was_open = live.get_public_open();
     live.set_public_open(false);
@@ -92,6 +104,11 @@ pub fn clear_public_lookup(live: &LiveUi) {
     live.set_public_handle("".into());
     live.set_public_chat_type("".into());
     live.set_public_status("".into());
+    live.set_public_membership("".into());
+    live.set_public_member_count("".into());
+    live.set_public_membership_action("".into());
+    live.set_public_membership_confirming(false);
+    live.set_public_results(ModelRc::default());
     live.set_public_messages(ModelRc::default());
     if was_open {
         live.set_public_query_revision(live.get_public_query_revision().wrapping_add(1));
@@ -209,6 +226,7 @@ pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::V
         live.set_contacts_status("".into());
         live.set_contact_query("".into());
         live.set_contact_query_dirty(false);
+        clear_invite(&live);
         clear_public_lookup(&live);
         live.set_account_search_open(false);
         live.set_account_search_busy(false);
@@ -361,6 +379,27 @@ pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::V
         }
         live.set_catalog_pending(false);
     }
+    let invite = &next.invite;
+    if invite.open() && ui.get_capture_state() == 0 {
+        live.set_invite_open(true);
+        live.set_invite_busy(invite.busy);
+        live.set_invite_result_revision(invite.revision);
+        live.set_invite_title(invite.title.as_str().into());
+        let details = invite.member_count.map_or_else(
+            || invite.chat_type.to_owned(),
+            |count| format!("{} · {count} members", invite.chat_type),
+        );
+        live.set_invite_details(details.into());
+        live.set_invite_status(invite.status.into());
+        live.set_invite_decision(
+            invite
+                .decision
+                .map_or("", |decision| decision.label())
+                .into(),
+        );
+    } else if live.get_invite_open() {
+        clear_invite(&live);
+    }
     let public = &next.public_search;
     if public.open() && ui.get_capture_state() == 0 {
         let reopening = !live.get_public_open();
@@ -372,6 +411,29 @@ pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::V
         live.set_public_handle(public.handle.as_str().into());
         live.set_public_chat_type(public.chat_type.into());
         live.set_public_status(public.status.into());
+        live.set_public_membership(public.role.into());
+        live.set_public_member_count(
+            public
+                .member_count
+                .map(|count| format!("{count} members"))
+                .unwrap_or_default()
+                .into(),
+        );
+        live.set_public_membership_action(public.change.map_or("", |change| change.label()).into());
+        live.set_public_membership_confirming(public.confirming);
+        if reopening || previous.public_search.results != public.results {
+            live.set_public_results(ModelRc::new(VecModel::from(
+                public
+                    .results
+                    .iter()
+                    .map(|row| crate::PublicChatRow {
+                        id: row.chat.to_string().into(),
+                        title: row.title.as_str().into(),
+                        subtitle: format!("@{} · {}", row.handle, row.chat_type).into(),
+                    })
+                    .collect::<Vec<_>>(),
+            )));
+        }
         if reopening || previous.public_search.history != public.history {
             live.set_public_messages(ModelRc::new(VecModel::from(
                 public
