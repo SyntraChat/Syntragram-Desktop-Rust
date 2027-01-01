@@ -1333,7 +1333,12 @@ mod tests {
             let joined = until_view(&|view| view.live.invite.status.starts_with("Joined."));
             assert_eq!(joined.live.active.as_ref().unwrap().id, CHAT);
             review(32, "t.me/+Offline_Member_Invite");
-            let known = until_view(&|view| view.live.invite.status.contains("already belong"));
+            // The in-flight "Checking whether you already belong…" notice
+            // is not a completed membership check. The next review would
+            // correctly be ignored while the known-group request is pending.
+            let known =
+                until_view(&|view| view.live.invite.revision == 32 && !view.live.invite.busy);
+            assert_eq!(known.live.invite.status, "You already belong to this chat.");
             assert!(known.live.invite.title.is_empty());
             assert!(known.live.invite.decision.is_none());
             review(33, "https://t.me/+Offline_Expired_Invite");

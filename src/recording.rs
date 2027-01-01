@@ -4,18 +4,18 @@ use std::sync::{
     atomic::{AtomicU8, AtomicU64, Ordering},
 };
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 use std::sync::atomic::{AtomicBool, AtomicU32};
 
-pub const SUPPORTED: bool = cfg!(target_os = "linux");
-#[cfg(target_os = "linux")]
+pub const SUPPORTED: bool = cfg!(any(target_os = "linux", windows));
+#[cfg(any(target_os = "linux", windows))]
 pub const RATE: u32 = 48_000;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub const LIMIT_SECONDS: u32 = 60;
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 const RECORD: u8 = 0;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 const REVIEW: u8 = 1;
 const CANCEL: u8 = 2;
 
@@ -51,14 +51,14 @@ pub struct Control {
     privacy: Arc<Privacy>,
     privacy_stamp: u64,
     command: AtomicU8,
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", windows, test))]
     started: AtomicBool,
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", windows, test))]
     seconds: AtomicU32,
 }
 
 impl Control {
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", windows, test))]
     pub fn new(focus: Arc<Focus>, privacy: Arc<Privacy>) -> Option<Self> {
         let focus_stamp = focus.stamp();
         let privacy_stamp = privacy.stamp();
@@ -79,34 +79,34 @@ impl Control {
             || self.privacy_stamp != self.privacy.stamp()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn cancel(&self) {
         self.command.store(CANCEL, Ordering::Release);
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", windows, test))]
     pub fn stop(&self) {
         let _ = self
             .command
             .compare_exchange(RECORD, REVIEW, Ordering::AcqRel, Ordering::Acquire);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn capturing(&self) -> bool {
         self.command.load(Ordering::Acquire) == RECORD && !self.canceled()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn started(&self) {
         self.started.store(true, Ordering::Release);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn report(&self, frames: usize) {
         self.seconds.store(frames as u32 / RATE, Ordering::Release);
     }
 
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", windows, test))]
     pub fn view(&self) -> View {
         View {
             started: self.started.load(Ordering::Acquire),

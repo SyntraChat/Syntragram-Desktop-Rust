@@ -3,14 +3,18 @@ use crate::file_io::{FILE_LIMIT, copy_until};
 use std::{
     fs::File,
     io::{Seek, SeekFrom},
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant, SystemTime},
 };
 
 const CHANGED: &str = "The saved video changed. Save it again before opening.";
+#[cfg(target_os = "linux")]
 const MISSING: &str = "Install FFplay or set SYNTRAGRAM_FFPLAY to its trusted absolute path.";
+#[cfg(windows)]
+const MISSING: &str =
+    "Use a trusted ffplay.exe beside Syntragram or set SYNTRAGRAM_FFPLAY to its absolute path.";
 const FAILED: &str = "FFplay could not play this saved video.";
 
 fn stamp_matches(file: &File, expected: (u64, SystemTime)) -> bool {
@@ -23,7 +27,7 @@ fn stamp_matches(file: &File, expected: (u64, SystemTime)) -> bool {
 }
 
 fn command(player: &Path, movie: &Path) -> Command {
-    let mut start = Command::new(player);
+    let mut start = crate::video::media_command(player);
     start
         .args([
             "-hide_banner",
@@ -67,11 +71,8 @@ pub(super) fn play(
     stamp: (u64, SystemTime),
     session: &Session,
 ) -> Result<(), &'static str> {
-    let executable = std::env::var_os("SYNTRAGRAM_FFPLAY")
-        .map_or_else(|| PathBuf::from("/usr/bin/ffplay"), PathBuf::from);
-    if !executable.is_absolute() || !executable.is_file() {
-        return Err(MISSING);
-    }
+    let executable = crate::video::media_tool("SYNTRAGRAM_FFPLAY", "ffplay.exe", "/usr/bin/ffplay")
+        .ok_or(MISSING)?;
     if session.stopped() || !stamp_matches(&file, stamp) {
         return Err(CHANGED);
     }
@@ -86,14 +87,15 @@ pub(super) fn play(
     if length != stamp.0 || !stamp_matches(&file, stamp) {
         return Err(CHANGED);
     }
-    let info = crate::video::inspect_until(copy.path(), || session.stopped())?;
+    // Both child processes reopen the staged file. Close the writer while
+    // retaining its guarded path, including on Windows.
+    let copy = copy.into_temp_path();
+    let info = crate::video::inspect_until(&copy, || session.stopped())?;
     if session.stopped() {
         return Ok(());
     }
 
-    let mut child = command(&executable, copy.path())
-        .spawn()
-        .map_err(|_| MISSING)?;
+    let mut child = command(&executable, &copy).spawn().map_err(|_| MISSING)?;
     if !session.stopped() {
         session.progress(Status {
             active: true,
@@ -139,8 +141,14 @@ mod tests {
 
     #[test]
     fn passes_a_local_video_as_one_argument_and_disables_external_references() {
-        let local = Path::new("/tmp/a; b.mp4");
-        let start = command(Path::new("/usr/bin/ffplay"), local);
+        #[cfg(not(windows))]
+        let (executable, local) = (Path::new("/usr/bin/ffplay"), Path::new("/tmp/a; b.mp4"));
+        #[cfg(windows)]
+        let (executable, local) = (
+            Path::new(r"C:\Program Files\FFmpeg\ffplay.exe"),
+            Path::new(r"C:\Temp\a; b.mp4"),
+        );
+        let start = command(executable, local);
         let args: Vec<_> = start.get_args().collect();
         assert_eq!(args.last(), Some(&local.as_os_str()));
         assert!(

@@ -109,7 +109,7 @@ enum Active {
         ticket: Ticket,
     },
     ReadyAudio(file_io::Inspected<u32>, Option<Arc<recording::Control>>),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     Recording {
         destination: Destination,
         control: Arc<recording::Control>,
@@ -166,7 +166,7 @@ pub struct Transfer {
     recording_focus: Arc<recording::Focus>,
     audio_privacy: Arc<playback::Privacy>,
     saved_video: Option<(File, (u64, std::time::SystemTime))>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     staging: PathBuf,
     consumed: u64,
     preview_token: u64,
@@ -178,7 +178,7 @@ impl Transfer {
     pub fn new(staging: PathBuf, cache: PathBuf) -> io::Result<Self> {
         Ok(Self {
             io: Some(file_io::Worker::start(staging.clone())?),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             staging,
             cache,
             ..Self::default()
@@ -189,7 +189,7 @@ impl Transfer {
         View {
             audio_allowed: self.player.available(),
             playback: self.player.status(),
-            video_allowed: cfg!(target_os = "linux") && self.video_player.available(),
+            video_allowed: self.video_player.available(),
             video_playback: self.video_player.status(),
             ..self.view.clone()
         }
@@ -209,7 +209,7 @@ impl Transfer {
         self.saved_video.as_ref().and(self.view.saved_video)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn play_video(&mut self, key: MediaKey) {
         if self.view.recording.is_some() || self.saved_video_key() != Some(key) {
             return;
@@ -224,7 +224,7 @@ impl Transfer {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     pub fn play_video(&mut self, _key: MediaKey) {}
 
     pub fn stop_video(&mut self, forget: bool) {
@@ -541,7 +541,7 @@ impl Transfer {
     }
 
     pub fn record_voice(&mut self, destination: Destination) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             if self.active.is_some() || !self.recording_available() {
                 return;
@@ -572,12 +572,12 @@ impl Transfer {
                 self.complete("The file worker is unavailable.");
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let _ = destination;
     }
 
     pub fn stop_recording(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(Active::Recording { control, .. }) = &self.active {
             control.stop();
             self.changed = true;
@@ -585,7 +585,7 @@ impl Transfer {
     }
 
     pub fn discard_recording(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(Active::Recording { control, .. }) = &self.active {
             control.cancel();
             self.changed = true;
@@ -1058,7 +1058,7 @@ impl Transfer {
         {
             self.discard_audio();
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if let Some(Active::Recording {
             destination,
             control,
@@ -1111,7 +1111,7 @@ impl Transfer {
                     _ => self.complete("The attachment could not be staged."),
                 }
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             Some(Active::Recording {
                 destination,
                 control,

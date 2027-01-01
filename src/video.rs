@@ -49,20 +49,61 @@ struct Tags {
     major_brand: String,
 }
 
-fn probe_path() -> Option<PathBuf> {
-    let path = if let Some(path) = std::env::var_os("SYNTRAGRAM_FFPROBE") {
+pub(crate) fn media_tool(env: &str, sidecar: &str, linux_path: &str) -> Option<PathBuf> {
+    let path = if let Some(path) = std::env::var_os(env) {
         PathBuf::from(path)
+    } else if cfg!(windows) {
+        std::env::current_exe().ok()?.with_file_name(sidecar)
     } else {
-        #[cfg(windows)]
-        {
-            std::env::current_exe().ok()?.with_file_name("ffprobe.exe")
-        }
-        #[cfg(not(windows))]
-        {
-            PathBuf::from("/usr/bin/ffprobe")
-        }
+        PathBuf::from(linux_path)
     };
-    (path.is_absolute() && path.is_file()).then_some(path)
+    trusted_tool_path(&path).then_some(path)
+}
+
+fn trusted_tool_path(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        local_windows_disk(path)
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            && std::fs::symlink_metadata(path).is_ok_and(|info| {
+                info.is_file() && info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            })
+            && path
+                .canonicalize()
+                .is_ok_and(|resolved| local_windows_disk(&resolved))
+    }
+    #[cfg(not(windows))]
+    path.is_file()
+}
+
+#[cfg(windows)]
+fn local_windows_disk(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    matches!(path.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+}
+
+pub(crate) fn media_command(tool: &Path) -> Command {
+    let command = Command::new(tool);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut command = command;
+        command
+            .current_dir(tool.parent().expect("absolute media tool has a directory"))
+            .env_remove("PATH")
+            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW still permits FFplay's SDL window.
+        command
+    }
+    #[cfg(not(windows))]
+    command
 }
 
 fn read_output(reader: impl Read) -> io::Result<Vec<u8>> {
@@ -177,7 +218,9 @@ pub(crate) fn probe_file(
     if canceled() {
         return Err("Media preparation canceled.");
     }
-    let mut command = Command::new(probe_path().ok_or(PROBE_MISSING)?);
+    let probe =
+        media_tool("SYNTRAGRAM_FFPROBE", "ffprobe.exe", "/usr/bin/ffprobe").ok_or(PROBE_MISSING)?;
+    let mut command = media_command(&probe);
     command
         .args([
             "-v",
@@ -194,11 +237,6 @@ pub(crate) fn probe_file(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
     let mut child = command.spawn().map_err(|_| PROBE_MISSING)?;
     let stdout = child.stdout.take().expect("piped probe output");
     let stderr = child.stderr.take().expect("piped probe diagnostics");
@@ -234,6 +272,28 @@ pub(crate) fn probe_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn windows_media_tools_require_a_local_executable_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("fixture.EXE");
+        std::fs::write(&executable, b"fixture only; never launched").unwrap();
+        assert!(trusted_tool_path(&executable));
+        assert!(!trusted_tool_path(Path::new("ffplay.exe")));
+        assert!(!trusted_tool_path(Path::new(r"\\host\share\ffplay.exe")));
+        assert!(!trusted_tool_path(&directory.path().join("missing.exe")));
+        let script = directory.path().join("fixture.cmd");
+        std::fs::write(&script, b"fixture").unwrap();
+        assert!(!trusted_tool_path(&script));
+        let command = media_command(&executable);
+        assert_eq!(command.get_current_dir(), Some(directory.path()));
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| key.eq_ignore_ascii_case("PATH") && value.is_none())
+        );
+    }
+
     use serde_json::json;
 
     #[test]

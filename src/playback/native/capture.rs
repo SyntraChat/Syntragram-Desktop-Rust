@@ -1,7 +1,7 @@
 use super::*;
 use crate::recording::{Control, LIMIT_SECONDS, RATE};
 use std::{
-    os::fd::AsRawFd,
+    io::Write,
     sync::{Mutex, atomic::AtomicBool, atomic::Ordering},
     time::Instant,
 };
@@ -96,6 +96,10 @@ impl InputDevice {
             userdata: std::ptr::from_mut(buffer).cast(),
         };
         // The paused capture device gets a stable buffer until SDL_CloseAudioDevice returns.
+        if !buffer.control.capturing() {
+            unsafe { quit(SDL_INIT_AUDIO) };
+            return Err(CANCELED);
+        }
         let id = unsafe { open(std::ptr::null(), 1, &spec, std::ptr::null_mut(), 0) };
         if id == 0 {
             unsafe { quit(SDL_INIT_AUDIO) };
@@ -185,6 +189,45 @@ pub fn check_encoder() -> Result<(), &'static str> {
     Ok(())
 }
 
+const MAX_ENCODED_BYTES: u64 = 8 * 1024 * 1024;
+
+// Virtual I/O keeps file ownership in Rust. In particular, a Windows CRT file
+// descriptor is not interchangeable with a Rust File's Windows handle.
+unsafe extern "C" fn append_or_overwrite(
+    data: *const c_void,
+    count: i64,
+    context: *mut c_void,
+) -> i64 {
+    let file = unsafe { &mut *context.cast::<FileIo>() };
+    if count == 0 {
+        return 0;
+    }
+    let Some(size) = u64::try_from(count)
+        .ok()
+        .filter(|size| *size <= MAX_ENCODED_BYTES.saturating_sub(file.position))
+    else {
+        file.failed = true;
+        return 0;
+    };
+    if data.is_null() {
+        file.failed = true;
+        return 0;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) };
+    if file.file.write_all(bytes).is_err() {
+        file.failed = true;
+        return 0;
+    }
+    file.position += size;
+    file.size = file.size.max(file.position);
+    count
+}
+
+static ENCODER_IO: VirtualIo = VirtualIo {
+    write: append_or_overwrite,
+    ..IO
+};
+
 pub fn encode(
     mut output: File,
     samples: Samples,
@@ -195,14 +238,32 @@ pub fn encode(
             "No usable microphone audio. Record for at least a quarter second and try again.",
         );
     }
+    if canceled() {
+        return Err(CANCELED);
+    }
     let library = load(Runtime::Decoder).map_err(|_| NO_ENCODER)?;
-    type OpenEncoder = unsafe extern "C" fn(c_int, c_int, *mut Info, c_int) -> *mut c_void;
     type WriteFrames = unsafe extern "C" fn(*mut c_void, *const i16, i64) -> i64;
-    let open = symbol!(library, "sf_open_fd", OpenEncoder);
+    let open = symbol!(library, "sf_open_virtual", OpenVirtual);
     let write = symbol!(library, "sf_writef_short", WriteFrames);
     let close = symbol!(library, "sf_close", DecoderStatus);
+    if output.metadata().map_err(|_| NO_ENCODER)?.len() != 0 || output.rewind().is_err() {
+        return Err(NO_ENCODER);
+    }
+    let mut output = FileIo {
+        file: output,
+        size: 0,
+        position: 0,
+        failed: false,
+    };
     let mut info = encoding_info();
-    let handle = unsafe { open(output.as_raw_fd(), 0x20, &mut info, 0) };
+    let handle = unsafe {
+        open(
+            &ENCODER_IO,
+            0x20,
+            &mut info,
+            std::ptr::from_mut(&mut output).cast(),
+        )
+    };
     if handle.is_null() {
         return Err(NO_ENCODER);
     }
@@ -215,10 +276,10 @@ pub fn encode(
     if canceled() {
         return Err(CANCELED);
     }
-    if status != 0 || !written || output.rewind().is_err() {
+    if status != 0 || !written || output.failed || output.file.rewind().is_err() {
         return Err(NO_ENCODER);
     }
-    let decoder = Decoder::open(output).map_err(|_| NO_ENCODER)?;
+    let decoder = Decoder::open(output.file).map_err(|_| NO_ENCODER)?;
     if decoder.info.format & 0x00ff_ffff != OGG_OPUS
         || decoder.info.channels != 1
         || decoder.info.rate != RATE as c_int
@@ -266,6 +327,41 @@ fn synthetic(
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn virtual_output_caps_writes_and_supports_backpatching() {
+        let owned = tempfile::tempfile().unwrap();
+        let mut file = FileIo {
+            file: owned,
+            size: 0,
+            position: 0,
+            failed: false,
+        };
+        let context = std::ptr::from_mut(&mut file).cast();
+        let first = b"ABCD";
+        assert_eq!(
+            unsafe { append_or_overwrite(first.as_ptr().cast(), 4, context) },
+            4
+        );
+        assert_eq!(unsafe { seek(1, 0, context) }, 1);
+        assert_eq!(
+            unsafe { append_or_overwrite(b"x".as_ptr().cast(), 1, context) },
+            1
+        );
+        assert_eq!(file.size, 4);
+        assert_eq!(unsafe { seek(0, 0, context) }, 0);
+        let mut bytes = [0; 4];
+        assert_eq!(unsafe { read(bytes.as_mut_ptr().cast(), 4, context) }, 4);
+        assert_eq!(&bytes, b"AxCD");
+        assert_eq!(
+            unsafe {
+                append_or_overwrite(first.as_ptr().cast(), MAX_ENCODED_BYTES as i64, context)
+            },
+            0
+        );
+        assert!(file.failed);
+        assert_eq!(file.file.metadata().unwrap().len(), 4);
+    }
 
     #[test]
     fn callback_stops_at_the_frame_limit_without_opening_a_device() {

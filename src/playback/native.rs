@@ -105,18 +105,19 @@ struct VirtualIo {
     tell: unsafe extern "C" fn(*mut c_void) -> i64,
 }
 
-struct Input {
+struct FileIo {
     file: File,
     size: u64,
     position: u64,
+    failed: bool,
 }
 
 unsafe extern "C" fn length(input: *mut c_void) -> i64 {
-    unsafe { (*input.cast::<Input>()).size as i64 }
+    unsafe { (*input.cast::<FileIo>()).size as i64 }
 }
 
 unsafe extern "C" fn seek(offset: i64, whence: c_int, input: *mut c_void) -> i64 {
-    let input = unsafe { &mut *input.cast::<Input>() };
+    let input = unsafe { &mut *input.cast::<FileIo>() };
     let position = match whence {
         0 => Some(offset),
         1 => (input.position as i64).checked_add(offset),
@@ -139,7 +140,7 @@ unsafe extern "C" fn seek(offset: i64, whence: c_int, input: *mut c_void) -> i64
 }
 
 unsafe extern "C" fn read(buffer: *mut c_void, count: i64, input: *mut c_void) -> i64 {
-    let input = unsafe { &mut *input.cast::<Input>() };
+    let input = unsafe { &mut *input.cast::<FileIo>() };
     let Ok(count) = u64::try_from(count) else {
         return 0;
     };
@@ -164,7 +165,7 @@ unsafe extern "C" fn write(_: *const c_void, _: i64, _: *mut c_void) -> i64 {
 }
 
 unsafe extern "C" fn tell(input: *mut c_void) -> i64 {
-    unsafe { (*input.cast::<Input>()).position as i64 }
+    unsafe { (*input.cast::<FileIo>()).position as i64 }
 }
 
 static IO: VirtualIo = VirtualIo {
@@ -175,7 +176,7 @@ static IO: VirtualIo = VirtualIo {
     tell,
 };
 
-type OpenDecoder =
+type OpenVirtual =
     unsafe extern "C" fn(*const VirtualIo, c_int, *mut Info, *mut c_void) -> *mut c_void;
 type ReadFrames = unsafe extern "C" fn(*mut c_void, *mut i16, i64) -> i64;
 type DecoderStatus = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -186,7 +187,7 @@ macro_rules! symbol {
     };
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) mod capture;
 
 struct Decoder {
@@ -195,7 +196,7 @@ struct Decoder {
     error: DecoderStatus,
     close: DecoderStatus,
     info: Info,
-    _input: Box<Input>,
+    _input: Box<FileIo>,
     _library: Library,
 }
 
@@ -215,18 +216,19 @@ impl Decoder {
         }
         file.rewind().map_err(|_| BAD_AUDIO)?;
         let library = load(Runtime::Decoder)?;
-        let open = symbol!(library, "sf_open_virtual", OpenDecoder);
+        let open = symbol!(library, "sf_open_virtual", OpenVirtual);
         let read_frames = symbol!(library, "sf_readf_short", ReadFrames);
         let error = symbol!(library, "sf_error", DecoderStatus);
         let close = symbol!(library, "sf_close", DecoderStatus);
-        let mut input = Box::new(Input {
+        let mut input = Box::new(FileIo {
             file,
             size,
             position: 0,
+            failed: false,
         });
         let mut info = Info::default();
         // libsndfile keeps the virtual I/O callbacks and the stable boxed handle until sf_close.
-        let handle = unsafe { open(&IO, 0x10, &mut info, (&mut *input as *mut Input).cast()) };
+        let handle = unsafe { open(&IO, 0x10, &mut info, (&mut *input as *mut FileIo).cast()) };
         if handle.is_null() {
             return Err(CODEC_INCOMPATIBLE);
         }

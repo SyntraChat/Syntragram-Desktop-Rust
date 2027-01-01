@@ -86,5 +86,10 @@ mod tests {
             Auth::from_update(&json!({"@type":"authorizationStateWaitRegistration"})),
             Some(Auth::Unsupported)
         );
+        assert!(
+            Auth::Unsupported
+                .credential("Fixture registration name")
+                .is_none()
+        );
     }
 }

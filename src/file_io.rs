@@ -30,7 +30,7 @@ pub enum Job {
         source: PathBuf,
         ticket: Ticket,
     },
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     Record {
         control: Arc<crate::recording::Control>,
         ticket: Ticket,
@@ -99,7 +99,7 @@ pub enum ResultKind {
     Photo(Result<Photo, crate::preview::Error>),
     Video(Result<Inspected<crate::video::Metadata>, &'static str>),
     Audio(Result<Inspected<u32>, &'static str>),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     Recording(Result<Inspected<u32>, &'static str>),
     Upload(Staged),
     Save(File),
@@ -142,7 +142,7 @@ impl Worker {
                             let result = stage_video(&staging, &source, &ticket, &cancel);
                             (ticket, result)
                         }
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", windows))]
                         Job::Record { control, ticket } => {
                             let result = record_voice(&staging, &control, &cancel);
                             (ticket, result)
@@ -497,14 +497,13 @@ fn stage_audio(
     .map(ResultKind::Audio)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn record_voice(
     staging: &Path,
     control: &crate::recording::Control,
     ending: &AtomicBool,
 ) -> io::Result<ResultKind> {
     use crate::playback::native::capture;
-    use std::os::unix::fs::OpenOptionsExt;
 
     if let Err(problem) = capture::check_encoder() {
         return Ok(ResultKind::Recording(Err(problem)));
@@ -520,12 +519,14 @@ fn record_voice(
         .prefix("voice-")
         .tempdir_in(staging)?;
     let path = directory.path().join("voice.ogg");
-    let output = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let output = options.open(&path)?;
     let duration = match capture::encode(output, samples, || {
         control.canceled() || ending.load(Ordering::Acquire)
     }) {

@@ -11,7 +11,7 @@ use std::{
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) mod native;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod video;
 
 #[derive(Debug, Default)]
@@ -107,7 +107,7 @@ impl Player {
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn play_video(
         &mut self,
         key: MediaKey,
