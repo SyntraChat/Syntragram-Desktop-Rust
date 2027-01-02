@@ -36,7 +36,11 @@ The pinned TDLib 1.8.72 schema requires the message database for `searchChatMess
 
 ## RC9 chat details
 
-The Details panel reads current group or channel membership, the Telegram-reported member count when available, and posting permissions. Roster browsing is separate and limited to active members with server-authorized access. Channel subscriber lists require administration. Syntragram withholds hidden rosters from non-administrators, excludes protected chats from the panel, and clears roster data when access changes. A stable conversation and draft remain underneath the panel. Mute and Unmute use the existing Telegram chat settings flow. Group creation, invite/removal controls, and channel publishing still require separate work and live validation.
+The Details panel reads current group or channel membership, the Telegram-reported member count when available, and posting permissions. Roster browsing is separate and limited to active members with server-authorized access. Channel subscriber lists require administration. Syntragram withholds hidden rosters from non-administrators, excludes protected chats from the panel, and clears roster data when access changes. A stable conversation and draft remain underneath the panel. Mute and Unmute use the existing Telegram chat settings flow. Invite/removal controls and channel publishing still require separate work and live validation.
+
+## RC10 basic group creation
+
+A verified saved profile can select up to 10 eligible personal contacts and separately review and confirm the title and members. The pinned TDLib result reports which selected users could not be added. Syntragram stays in the original conversation and sends no follow-up requests to add or contact missing members. Confirmed creation produces Telegram's standard group service event. Closing or hiding a pending request invalidates the review and prevents another creation in the same session. An unconfirmed submission is never automatically replayed. Outcome and selected contacts stay in memory. After restarting, inspect the Telegram chat list before starting over. Real-server creation and permission behavior remain pending.
 
 ## Offline release smoke
 

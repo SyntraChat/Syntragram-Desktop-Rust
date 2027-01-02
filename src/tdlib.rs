@@ -1210,6 +1210,70 @@ mod tests {
         action(Action::Open(CHAT));
         until_view(&|view| !view.live.history_busy && view.live.messages.len() >= 4);
 
+        if std::env::var_os("SYNTRAGRAM_FIXTURE_GROUP_CREATE").is_some() {
+            use crate::group_create::Action as Group;
+            assert!(worker.record_draft(CHAT, "Synthetic group creation draft"));
+            let group_action = |command| action(Action::Group(command));
+            let review = |title: &str| {
+                group_action(Group::Open);
+                until_view(&|v| v.live.group_create.open && v.live.contacts.open);
+                action(Action::FindContacts(String::new()));
+                let contacts =
+                    until_view(&|v| !v.live.contacts.busy && v.live.contacts.rows.len() == 2);
+                let mut revision = contacts.live.group_create.revision;
+                for (index, user) in [701, 702].into_iter().enumerate() {
+                    group_action(Group::Select {
+                        contacts: contacts.live.contacts.token,
+                        revision,
+                        user,
+                    });
+                    revision = until_view(&|v| v.live.group_create.members.len() == index + 1)
+                        .live
+                        .group_create
+                        .revision;
+                }
+                group_action(Group::Review {
+                    revision,
+                    title: title.into(),
+                });
+                until_view(&|v| v.live.group_create.reviewed)
+                    .live
+                    .group_create
+                    .revision
+            };
+            let stale = review("Must not create fixture group");
+            worker.set_streamer(true);
+            until_view(&|v| !v.live.group_create.open && !v.live.group_create.available);
+            group_action(Group::Confirm(stale));
+            worker.set_streamer(false);
+            until_view(&|v| v.live.group_create.available);
+            for (title, expected) in [
+                ("Complete fixture group", "all 2"),
+                ("Partial fixture group", "1 of 2"),
+            ] {
+                let revision = review(title);
+                group_action(Group::Confirm(revision.wrapping_sub(1)));
+                group_action(Group::Confirm(revision));
+                group_action(Group::Confirm(revision));
+                let result = until_view(&|v| v.live.group_create.finished);
+                assert!(result.live.group_create.status.contains(expected));
+                assert_eq!(result.live.active.as_ref().unwrap().id, CHAT);
+                assert_eq!(
+                    result
+                        .live
+                        .drafts
+                        .saved
+                        .as_ref()
+                        .unwrap()
+                        .get(&CHAT.into())
+                        .unwrap(),
+                    "Synthetic group creation draft"
+                );
+                group_action(Group::Close);
+                until_view(&|v| !v.live.group_create.open);
+            }
+        }
+
         if std::env::var_os("SYNTRAGRAM_FIXTURE_CHAT_DETAILS").is_some() {
             const GROUP: i64 = CHAT + 600;
             const CHANNEL: i64 = CHAT + 601;

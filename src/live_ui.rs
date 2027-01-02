@@ -205,6 +205,8 @@ pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::V
         live.set_can_send(false);
         clear_find(&live);
         clear_details(&live);
+        clear_group(&live);
+        live.set_group_available(false);
         live.set_details_available(false);
         live.set_find_allowed(false);
         live.set_find_pin(false);
@@ -400,6 +402,7 @@ pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::V
     } else if live.get_invite_open() {
         clear_invite(&live);
     }
+    apply_group(&live, &previous.group_create, &next.group_create);
     let public = &next.public_search;
     if public.open() && ui.get_capture_state() == 0 {
         let reopening = !live.get_public_open();
@@ -1050,6 +1053,55 @@ fn render_image(
                 .into(),
             );
         }
+    }
+}
+
+pub fn clear_group(live: &LiveUi<'_>) {
+    if live.get_group_open() {
+        live.set_contacts_open(false);
+        live.set_contacts_rows(ModelRc::default());
+        live.set_contact_query("".into());
+    }
+    live.set_group_open(false);
+    live.set_group_title("".into());
+    live.set_group_review_title("".into());
+    live.set_group_status("".into());
+    live.set_group_members(ModelRc::default());
+}
+
+fn apply_group(
+    live: &LiveUi<'_>,
+    old: &crate::group_create::View,
+    next: &crate::group_create::View,
+) {
+    live.set_group_available(next.available);
+    if live.get_public_streamer() || !next.open {
+        if live.get_group_open() {
+            clear_group(live);
+        }
+        return;
+    }
+    let opening = !live.get_group_open();
+    if opening || next.finished {
+        live.set_group_title("".into());
+    }
+    live.set_group_open(true);
+    live.set_group_busy(next.busy);
+    live.set_group_reviewed(next.reviewed);
+    live.set_group_finished(next.finished);
+    live.set_group_revision(next.revision.to_string().into());
+    live.set_group_review_title(next.title.as_str().into());
+    live.set_group_status(next.status.as_str().into());
+    if opening || old.members != next.members {
+        let rows = next
+            .members
+            .iter()
+            .map(|(id, name)| AccountChatRow {
+                id: id.to_string().into(),
+                title: name.as_str().into(),
+            })
+            .collect::<Vec<_>>();
+        live.set_group_members(ModelRc::new(VecModel::from(rows)));
     }
 }
 

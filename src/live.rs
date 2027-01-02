@@ -1,6 +1,6 @@
 use crate::{
-    account_search, chat_details, composer, contacts, drafts, forum, forwarding, invite, pins,
-    public_search, reactions, search, transfer,
+    account_search, chat_details, composer, contacts, drafts, forum, forwarding, group_create,
+    invite, pins, public_search, reactions, search, transfer,
 };
 use serde_json::{Value, json};
 use std::{
@@ -44,6 +44,7 @@ pub enum Action {
     },
     CancelPublicMembership(i32),
     ShowContacts(bool),
+    Group(group_create::Action),
     FindContacts(String),
     OpenContact {
         token: u64,
@@ -198,6 +199,7 @@ pub struct View {
     pub public_search: public_search::View,
     pub invite: invite::View,
     pub contacts: contacts::View,
+    pub group_create: group_create::View,
     pub forum: ForumView,
     pub active: Option<Chat>,
     pub messages: Vec<Row>,
@@ -250,6 +252,7 @@ enum Request {
     Public(public_search::Request),
     Invite(invite::Request),
     Contacts(contacts::Request),
+    CreateGroup(u64),
     RecoveryChat(u64, i64),
     RecoveryTopic {
         generation: u64,
@@ -295,6 +298,7 @@ pub struct Live {
     public_search: public_search::Search,
     invite: invite::Panel,
     contacts: contacts::Picker,
+    group_create: group_create::Panel,
     users: BTreeMap<i64, UserSummary>,
     history: History,
     forum: Option<forum::Panel>,
@@ -340,6 +344,7 @@ impl Live {
     }
 
     pub fn set_journal(&mut self, journal: drafts::Journal) {
+        self.contacts.set_own_id(journal.owner());
         self.journal = Some(journal);
         self.dirty = true;
     }
@@ -425,6 +430,7 @@ impl Live {
         self.search_online = online;
         if !online {
             self.search.connection_lost();
+            self.close_group_creation();
             self.chat_details.close();
         }
         self.dirty = true;
@@ -434,6 +440,7 @@ impl Live {
         let stamp = self.panel_privacy.stamp();
         if stamp != self.panel_privacy_stamp {
             self.panel_privacy_stamp = stamp;
+            self.close_group_creation();
             self.search.set_open(false);
             self.chat_details.close();
             self.dirty = true;
@@ -455,6 +462,7 @@ impl Live {
     }
 
     pub fn stop_audio(&mut self) {
+        self.close_group_creation();
         self.public_search.close();
         self.invite.close();
         self.transfer.discard_recording();
@@ -670,6 +678,7 @@ impl Live {
             public_search: self.public_search.view(),
             invite: self.invite.view(),
             contacts: self.contacts.view(),
+            group_create: self.group_create.view(self.group_creation_available()),
             forum: self.forum_view(),
             active: self.catalog.0.get(&self.history.chat).cloned(),
             messages: self
@@ -738,6 +747,78 @@ impl Live {
     pub fn dirty(&mut self) -> bool {
         let changes = self.transfer.changed();
         std::mem::take(&mut self.dirty) || changes
+    }
+
+    fn group_creation_available(&self) -> bool {
+        self.shown
+            && !self.panel_privacy.blocked()
+            && self
+                .journal
+                .as_ref()
+                .is_some_and(|journal| journal.owner() > 0)
+    }
+
+    fn close_group_creation(&mut self) {
+        if self.group_create.is_open() {
+            self.group_create.close();
+            self.contacts.reset(false);
+            self.dirty = true;
+        }
+    }
+
+    fn group_action(&mut self, action: group_create::Action, send: &mut impl FnMut(Value) -> u64) {
+        use group_create::Action as Group;
+        if matches!(action, Group::Close) {
+            self.close_group_creation();
+            return;
+        }
+        if !self.group_creation_available() {
+            return;
+        }
+        let owner = self.journal.as_ref().map_or(0, drafts::Journal::owner);
+        match action {
+            Group::Open if !self.group_create.is_open() => {
+                self.account_search.reset(false);
+                self.public_search.close();
+                self.invite.close();
+                self.search.set_open(false);
+                self.chat_details.close();
+                self.contacts.reset(true);
+                self.group_create.open();
+            }
+            Group::Select {
+                contacts,
+                revision,
+                user,
+            } if user != owner
+                && !self.contacts.busy()
+                && self.contacts.accepts_selection(contacts, user) =>
+            {
+                if let Some((_, name)) = self
+                    .contacts
+                    .view()
+                    .rows
+                    .into_iter()
+                    .find(|(key, _)| *key == user)
+                {
+                    self.group_create.select(revision, user, name);
+                }
+            }
+            Group::Remove { revision, user } => self.group_create.remove(revision, user),
+            Group::Review { revision, title } => self.group_create.review(revision, &title),
+            Group::Edit(revision) => self.group_create.edit(revision),
+            Group::Confirm(revision) => {
+                if let Some(body) = self.group_create.request(revision) {
+                    if self.search_online && self.submit(body, Request::CreateGroup(revision), send)
+                    {
+                        self.group_create.submitted(revision);
+                    } else {
+                        self.group_create.unavailable();
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn details_chat(&self) -> Option<&Chat> {
@@ -1567,6 +1648,10 @@ impl Live {
         if !self.shown && !matches!(action, Action::Send { .. }) {
             return;
         }
+        if let Action::Group(action) = action {
+            self.group_action(action, send);
+            return;
+        }
         if let Action::Invite(action) = action {
             if matches!(action, invite::Action::Open) {
                 self.public_search.close();
@@ -1658,6 +1743,7 @@ impl Live {
             Action::Show(_)
             | Action::PublicSearch(_)
             | Action::Invite(_)
+            | Action::Group(_)
             | Action::PublicMembership { .. }
             | Action::CancelPublicMembership(_) => unreachable!(),
             Action::ChatDetails(chat, false) if chat == active => self.chat_details.close(),
@@ -1926,6 +2012,7 @@ impl Live {
                 self.open_account_chat(token, chat, send);
             }
             Action::ShowContacts(open) => {
+                self.close_group_creation();
                 if open {
                     self.account_search.reset(false);
                 }
@@ -1948,7 +2035,9 @@ impl Live {
                 }
             }
             Action::OpenContact { token, user }
-                if !self.contacts.busy() && self.contacts.accepts_selection(token, user) =>
+                if !self.group_create.is_open()
+                    && !self.contacts.busy()
+                    && self.contacts.accepts_selection(token, user) =>
             {
                 if self.submit(
                     json!({"@type":"createPrivateChat","user_id":user,"force":false}),
@@ -2385,6 +2474,7 @@ impl Live {
                 }
                 match request {
                     Request::Contacts(request) => self.contacts.timeout(*request),
+                    Request::CreateGroup(revision) => self.group_create.timeout(*revision),
                     Request::ChatDetails(request) => self.chat_details.error(*request, "Telegram did not respond. Try again."),
                     Request::Invite(request) => self.invite.failed(*request, "Telegram did not respond. Review the invite again."),
                     Request::Public(request) => self.public_search.failed(*request, "Public lookup timed out. Try again when Telegram reconnects."),
@@ -2645,6 +2735,7 @@ impl Live {
             "updateUser" => {
                 let user = &v["user"];
                 self.contacts.update_user(user);
+                self.group_create.contact_update(user);
                 let key = id(&user["id"]);
                 if self.users.len() < CHAT_LIMIT * 2 || self.users.contains_key(&key) {
                     let first = limited(&user["first_name"], 80);
@@ -2763,6 +2854,13 @@ impl Live {
             return;
         }
         match req {
+            Request::CreateGroup(revision) => {
+                self.synchronize_panel_privacy();
+                if self.group_creation_available() {
+                    self.group_create.response(revision, v);
+                }
+                return;
+            }
             Request::ChatDetails(request) => {
                 self.synchronize_panel_privacy();
                 if self

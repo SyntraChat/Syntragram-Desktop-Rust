@@ -165,7 +165,7 @@ impl Picker {
     }
 }
 
-fn contact_name(user: &Value) -> Option<String> {
+pub fn contact_name(user: &Value) -> Option<String> {
     if user["is_contact"] != true
         || user["have_access"] != true
         || kind(&user["type"]) != "userTypeRegular"

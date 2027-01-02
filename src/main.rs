@@ -8,6 +8,7 @@ mod file_io;
 mod file_picker;
 mod forum;
 mod forwarding;
+mod group_create;
 mod invite;
 mod live;
 mod live_ui;
@@ -567,6 +568,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         live_ui::clear_invite(&ui.global::<LiveUi>());
         live_ui::clear_find(&ui.global::<LiveUi>());
         live_ui::clear_details(&ui.global::<LiveUi>());
+        live_ui::clear_group(&ui.global::<LiveUi>());
         file_picker::invalidate(&ui.global::<LiveUi>());
         app.notifications.streamer(true);
         if let Some(worker) = app.worker.borrow().as_ref() {
@@ -1010,6 +1012,61 @@ fn register_live_actions(ui: &MainWindow, app: &Rc<Application>) -> slint::Timer
                     chat: key(chat),
                 },
             );
+        }
+    });
+    live_callback!(on_group_start, |app, ui, _pane| {
+        app.visible.borrow_mut().pending.clear();
+        app.live_action(&ui, Action::Group(group_create::Action::Open));
+    });
+    live_callback!(on_group_close, |app, ui, _pane| {
+        app.live_action(&ui, Action::Group(group_create::Action::Close));
+    });
+    live_callback!(on_group_select, |app, ui, pane, user| {
+        if !pane.get_contact_query_dirty()
+            && !pane.get_contacts_busy()
+            && let (Ok(contacts), Ok(revision)) = (
+                pane.get_contacts_token().parse(),
+                pane.get_group_revision().parse(),
+            )
+        {
+            app.live_action(
+                &ui,
+                Action::Group(group_create::Action::Select {
+                    contacts,
+                    revision,
+                    user: key(user),
+                }),
+            );
+        }
+    });
+    live_callback!(on_group_remove, |app, ui, pane, user| {
+        if let Ok(revision) = pane.get_group_revision().parse() {
+            app.live_action(
+                &ui,
+                Action::Group(group_create::Action::Remove {
+                    revision,
+                    user: key(user),
+                }),
+            );
+        }
+    });
+    live_callback!(on_group_review, |app, ui, pane, title| {
+        if let Ok(revision) = pane.get_group_revision().parse() {
+            let title = title.chars().take(129).collect();
+            app.live_action(
+                &ui,
+                Action::Group(group_create::Action::Review { revision, title }),
+            );
+        }
+    });
+    live_callback!(on_group_edit, |app, ui, pane| {
+        if let Ok(revision) = pane.get_group_revision().parse() {
+            app.live_action(&ui, Action::Group(group_create::Action::Edit(revision)));
+        }
+    });
+    live_callback!(on_group_confirm, |app, ui, pane| {
+        if let Ok(revision) = pane.get_group_revision().parse() {
+            app.live_action(&ui, Action::Group(group_create::Action::Confirm(revision)));
         }
     });
     live_callback!(on_show_contacts, |app, ui, _pane, open| {

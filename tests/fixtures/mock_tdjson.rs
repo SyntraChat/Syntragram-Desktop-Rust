@@ -447,6 +447,24 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
                 .unwrap_or(1001);
             reply = json!({"@type":"user","id":id});
         }
+        "createNewBasicGroupChat" => {
+            assert!(std::env::var_os("SYNTRAGRAM_FIXTURE_GROUP_CREATE").is_some());
+            assert_eq!(request["user_ids"], json!([701,702]));
+            assert_eq!(request["message_auto_delete_time"], 0);
+            let title = request["title"].as_str().unwrap();
+            let (group, missing) = match title {
+                "Complete fixture group" => (101, Vec::new()),
+                "Partial fixture group" => (102, vec![json!({"@type":"failedToAddMember","user_id":702,
+                    "premium_would_allow_invite":false,"premium_required_to_send_messages":false})]),
+                _ => panic!("Unexpected explicit group creation"),
+            };
+            event(json!({"@type":"updateNewChat","chat":{"@type":"chat","id":-group,
+                "title":title,"type":{"@type":"chatTypeBasicGroup","basic_group_id":group},
+                "has_protected_content":false,"positions":[{"list":{"@type":"chatListMain"},"order":9201}]}}));
+            reply = json!({"@type":"createdBasicGroupChat","chat_id":-group,
+                "failed_to_add_members":{"@type":"failedToAddMembers","failed_to_add_members":missing}});
+            eprintln!("Offline fixture acknowledged a reviewed group creation.");
+        }
         "searchContacts" => {
             assert_eq!(request["limit"], 8);
             reply = match request["query"].as_str() {

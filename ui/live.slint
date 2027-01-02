@@ -102,6 +102,23 @@ export global LiveUi {
     in property <[AccountChatRow]> account-search-rows;
     in property <string> account-search-status;
     in property <bool> contacts-open;
+    in property <bool> group-available;
+    in property <bool> group-open;
+    in property <bool> group-busy;
+    in property <bool> group-reviewed;
+    in property <bool> group-finished;
+    in property <string> group-revision;
+    in property <string> group-review-title;
+    in property <string> group-status;
+    in property <[AccountChatRow]> group-members;
+    in-out property <string> group-title;
+    callback group-start();
+    callback group-close();
+    callback group-select(string);
+    callback group-remove(string);
+    callback group-review(string);
+    callback group-edit();
+    callback group-confirm();
     in property <bool> contacts-busy;
     in property <string> contacts-token;
     in property <[AccountChatRow]> contacts-rows;
@@ -371,6 +388,71 @@ component LiveBubble inherits Rectangle {
                         }
                         return reject;
                     }
+                }
+            }
+        }
+    }
+}
+
+component GroupCreation inherits Rectangle {
+    background: Theme.canvas;
+    VerticalLayout {
+        padding: 14px; spacing: 8px;
+        HorizontalLayout {
+            height: 36px; spacing: 6px;
+            Label {
+                text: LiveUi.group-reviewed ? "Review new group" : "New basic group";
+                font-size: 16px * Theme.text-scale; font-weight: 700; horizontal-stretch: 1;
+            }
+            Action {
+                label: LiveUi.group-busy ? "Hide" : "Back to chat";
+                clicked => { LiveUi.group-close(); }
+            }
+        }
+        if !LiveUi.group-reviewed && !LiveUi.group-finished : Field {
+            height: 38px;
+            placeholder: "Group title";
+            value <=> LiveUi.group-title;
+        }
+        if LiveUi.group-reviewed : Label {
+            text: LiveUi.group-review-title;
+            font-weight: 700; wrap: word-wrap;
+        }
+        if !LiveUi.group-finished : Label {
+            text: LiveUi.group-reviewed
+                ? "Creating this group adds the selected contacts. Telegram may prevent some from being added."
+                : "Find existing Telegram contacts in the left pane and select up to 10.";
+            color: Theme.muted; wrap: word-wrap;
+        }
+        if LiveUi.group-status != "" : Label { text: LiveUi.group-status; wrap: word-wrap; }
+        if !LiveUi.group-finished : ListView {
+            vertical-stretch: 1;
+            horizontal-scrollbar-policy: always-off;
+            for person in LiveUi.group-members : Rectangle {
+                width: parent.width; height: 40px * max(1, Theme.text-scale);
+                HorizontalLayout {
+                    spacing: 6px; alignment: start;
+                    Label { text: person.title; horizontal-stretch: 1; overflow: elide; }
+                    if !LiveUi.group-reviewed : Action {
+                        label: "Remove";
+                        accessible-label: "Remove " + person.title;
+                        clicked => { LiveUi.group-remove(person.id); }
+                    }
+                }
+            }
+        }
+        if !LiveUi.group-finished : HorizontalLayout {
+            height: 38px; spacing: 6px; alignment: start;
+            if LiveUi.group-reviewed : Action {
+                label: "Edit"; enabled: !LiveUi.group-busy;
+                clicked => { LiveUi.group-edit(); }
+            }
+            Action {
+                label: LiveUi.group-reviewed ? "Create group" : "Review group";
+                strong: true; enabled: !LiveUi.group-busy;
+                clicked => {
+                    if LiveUi.group-reviewed { LiveUi.group-confirm(); }
+                    else { LiveUi.group-review(LiveUi.group-title); }
                 }
             }
         }
@@ -804,7 +886,7 @@ export component LivePanel inherits Rectangle {
                 HorizontalLayout {
                     spacing: 4px;
                     Label {
-                        text: LiveUi.contacts-open ? "Contacts" : "Telegram chats";
+                        text: LiveUi.group-open ? "Select contacts" : LiveUi.contacts-open ? "Contacts" : "Telegram chats";
                         horizontal-stretch: 1;
                         font-weight: 700; font-size: 15px * Theme.text-scale; overflow: elide;
                     }
@@ -812,9 +894,14 @@ export component LivePanel inherits Rectangle {
                         label: LiveUi.contacts-open ? "Back" : "New chat";
                         clicked => {
                             root.lists-open = false;
-                            LiveUi.show-contacts(!LiveUi.contacts-open);
+                            if LiveUi.group-open { LiveUi.group-close(); }
+                            else { LiveUi.show-contacts(!LiveUi.contacts-open); }
                         }
                     }
+                }
+                if !LiveUi.contacts-open && LiveUi.group-available && !LiveUi.public-streamer : Action {
+                    label: "New group";
+                    clicked => { LiveUi.group-start(); }
                 }
                 if !LiveUi.contacts-open && !LiveUi.public-streamer : Action {
                     label: "Public search";
@@ -831,18 +918,19 @@ export component LivePanel inherits Rectangle {
                         height: 37px;
                         placeholder: "Contact name or username";
                         value <=> LiveUi.contact-query;
-                        enabled: !LiveUi.contacts-busy;
+                        enabled: !LiveUi.contacts-busy && (!LiveUi.group-open || (!LiveUi.group-reviewed && !LiveUi.group-finished));
                         changed-text(_) => { LiveUi.contact-query-dirty = true; }
                         submitted(_) => { LiveUi.find-contacts(); }
                     }
                     Action {
                         label: LiveUi.contact-query == "" ? "Show contacts" : "Find contacts";
-                        enabled: !LiveUi.contacts-busy;
+                        enabled: !LiveUi.contacts-busy && (!LiveUi.group-open || (!LiveUi.group-reviewed && !LiveUi.group-finished));
                         clicked => { LiveUi.find-contacts(); }
                     }
                     Label {
                         text: LiveUi.contact-query-dirty && !LiveUi.contacts-busy
-                            ? "Search your Telegram contacts." : LiveUi.contacts-status;
+                            ? "Search your Telegram contacts." : LiveUi.group-open && !LiveUi.contacts-busy && LiveUi.contacts-rows.length > 0
+                                ? "Choose contacts to add." : LiveUi.contacts-status;
                         color: Theme.muted; wrap: word-wrap;
                     }
                     if !LiveUi.contact-query-dirty : ScrollView {
@@ -855,9 +943,12 @@ export component LivePanel inherits Rectangle {
                             for row in LiveUi.contacts-rows : Action {
                                 height: 38px;
                                 label: row.title;
-                                accessible-label: "Open conversation with " + row.title;
-                                enabled: !LiveUi.contacts-busy;
-                                clicked => { LiveUi.open-contact(row.id); }
+                                accessible-label: (LiveUi.group-open ? "Select " : "Open conversation with ") + row.title;
+                                enabled: !LiveUi.contacts-busy && (!LiveUi.group-open || (!LiveUi.group-reviewed && !LiveUi.group-finished));
+                                clicked => {
+                                    if LiveUi.group-open { LiveUi.group-select(row.id); }
+                                    else { LiveUi.open-contact(row.id); }
+                                }
                             }
                         }
                     }
@@ -975,7 +1066,7 @@ export component LivePanel inherits Rectangle {
         }
         Rectangle { width: 1px; background: Theme.line; }
         VerticalLayout {
-            if LiveUi.chat == "" : Label {
+            if LiveUi.chat == "" && !LiveUi.group-open : Label {
                 text: "Select a Telegram conversation";
                 horizontal-alignment: center;
                 vertical-stretch: 1;
@@ -1089,14 +1180,14 @@ export component LivePanel inherits Rectangle {
                     y: 12px; width: 100%; horizontal-alignment: center;
                 }
                 history := ListView {
-                    visible: LiveUi.chat != "" && (!LiveUi.forum-open || LiveUi.forum-topic != 0) && !LiveUi.finding && !LiveUi.details-open && !LiveUi.image-open && !LiveUi.forward-open;
+                    visible: LiveUi.chat != "" && (!LiveUi.forum-open || LiveUi.forum-topic != 0) && !LiveUi.finding && !LiveUi.details-open && !LiveUi.group-open && !LiveUi.image-open && !LiveUi.forward-open;
                     width: 100%; height: 100%;
                     horizontal-scrollbar-policy: always-off;
                     for message in LiveUi.messages : LiveBubble {
                         width: parent.width; message: message; compact: root.compact;
                         selected: message.id == LiveUi.selected;
                         read-probe: LiveUi.read-probe;
-                        in-view: root.shown && (!LiveUi.forum-open || LiveUi.forum-topic != 0) && !LiveUi.finding && !LiveUi.details-open && !LiveUi.image-open && !LiveUi.forward-open && LiveUi.focused && !LiveUi.history-busy && self.height > 0px
+                        in-view: root.shown && (!LiveUi.forum-open || LiveUi.forum-topic != 0) && !LiveUi.finding && !LiveUi.details-open && !LiveUi.group-open && !LiveUi.image-open && !LiveUi.forward-open && LiveUi.focused && !LiveUi.history-busy && self.height > 0px
                             && self.y + min(self.height, 28px) > -history.content-y
                             && self.y + 12px < history.visible-height - history.content-y;
                         choose => { LiveUi.target(message.id); }
@@ -1107,6 +1198,9 @@ export component LivePanel inherits Rectangle {
                     visible: LiveUi.finding; width: 100%; height: 100%;
                 }
                 if LiveUi.details-open && !LiveUi.public-streamer : ChatDetails {
+                    width: 100%; height: 100%;
+                }
+                if LiveUi.group-open && !LiveUi.public-streamer : GroupCreation {
                     width: 100%; height: 100%;
                 }
                 if LiveUi.forward-open && !LiveUi.finding && !LiveUi.details-open : Rectangle {
