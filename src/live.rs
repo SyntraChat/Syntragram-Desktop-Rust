@@ -1,6 +1,6 @@
 use crate::{
     account_search, chat_details, composer, contacts, drafts, forum, forwarding, group_create,
-    invite, pins, public_search, reactions, search, transfer,
+    invite, member_add, member_remove, pins, public_search, reactions, search, transfer,
 };
 use serde_json::{Value, json};
 use std::{
@@ -45,6 +45,7 @@ pub enum Action {
     CancelPublicMembership(i32),
     ShowContacts(bool),
     Group(group_create::Action),
+    RemoveMember(member_remove::Action),
     FindContacts(String),
     OpenContact {
         token: u64,
@@ -200,6 +201,8 @@ pub struct View {
     pub invite: invite::View,
     pub contacts: contacts::View,
     pub group_create: group_create::View,
+    pub can_add_members: bool,
+    pub member_removal: member_remove::View,
     pub forum: ForumView,
     pub active: Option<Chat>,
     pub messages: Vec<Row>,
@@ -253,6 +256,8 @@ enum Request {
     Invite(invite::Request),
     Contacts(contacts::Request),
     CreateGroup(u64),
+    CheckAddition(member_add::Request),
+    MemberRemoval(member_remove::Request),
     RecoveryChat(u64, i64),
     RecoveryTopic {
         generation: u64,
@@ -284,6 +289,7 @@ enum Request {
 struct UserSummary {
     name: String,
     regular_forward_target: bool,
+    regular_accessible: bool,
 }
 
 #[derive(Default)]
@@ -299,6 +305,7 @@ pub struct Live {
     invite: invite::Panel,
     contacts: contacts::Picker,
     group_create: group_create::Panel,
+    member_removal: member_remove::Panel,
     users: BTreeMap<i64, UserSummary>,
     history: History,
     forum: Option<forum::Panel>,
@@ -431,6 +438,7 @@ impl Live {
         if !online {
             self.search.connection_lost();
             self.close_group_creation();
+            self.member_removal.close();
             self.chat_details.close();
         }
         self.dirty = true;
@@ -440,6 +448,7 @@ impl Live {
         let stamp = self.panel_privacy.stamp();
         if stamp != self.panel_privacy_stamp {
             self.panel_privacy_stamp = stamp;
+            self.member_removal.close();
             self.close_group_creation();
             self.search.set_open(false);
             self.chat_details.close();
@@ -462,6 +471,7 @@ impl Live {
     }
 
     pub fn stop_audio(&mut self) {
+        self.member_removal.close();
         self.close_group_creation();
         self.public_search.close();
         self.invite.close();
@@ -679,6 +689,11 @@ impl Live {
             invite: self.invite.view(),
             contacts: self.contacts.view(),
             group_create: self.group_create.view(self.group_creation_available()),
+            can_add_members: self.group_creation_available()
+                && self.search_online
+                && self
+                    .details_chat()
+                    .is_some_and(|chat| self.chat_details.can_add(chat)),
             forum: self.forum_view(),
             active: self.catalog.0.get(&self.history.chat).cloned(),
             messages: self
@@ -730,9 +745,20 @@ impl Live {
             can_send_photo: self.media_target(drafts::Media::Photo).is_some(),
             can_send_video: self.media_target(drafts::Media::Video).is_some(),
             can_send_audio: self.media_target(drafts::Media::Audio).is_some(),
-            chat_details: self.chat_details.view(self.details_chat(), |id| {
-                self.users.get(&id).map(|user| user.name.clone())
-            }),
+            chat_details: self.chat_details.view_with_removal(
+                self.details_chat(),
+                |id| self.users.get(&id).map(|user| user.name.clone()),
+                |id| {
+                    self.search_online
+                        && self.member_removal.can_review()
+                        && self.removal_user(id).is_some()
+                },
+            ),
+            member_removal: if self.panel_privacy.blocked() {
+                member_remove::View::default()
+            } else {
+                self.member_removal.view()
+            },
             can_send_voice: self.media_target(drafts::Media::Voice).is_some(),
             chat_controls_busy: self.chat_controls_busy(self.history.chat),
             search: self.search.snapshot(
@@ -766,6 +792,140 @@ impl Live {
         }
     }
 
+    fn current_member_target(&self, target: member_add::Target) -> bool {
+        self.group_creation_available()
+            && self.search_online
+            && self.history.chat == target.chat
+            && self
+                .catalog
+                .0
+                .get(&target.chat)
+                .and_then(chat_details::Group::for_chat)
+                == Some(target.group)
+    }
+
+    fn advance_addition(
+        &mut self,
+        next: Option<member_add::Next>,
+        send: &mut impl FnMut(Value) -> u64,
+    ) {
+        let Some(next) = next else { return };
+        if self
+            .group_create
+            .target()
+            .is_none_or(|target| !self.current_member_target(target))
+        {
+            self.close_group_creation();
+            return;
+        }
+        match next {
+            member_add::Next::Read(body, request) => {
+                if !self.submit(body, Request::CheckAddition(request), send) {
+                    self.group_create
+                        .add_read_failed(request, "Telegram is busy. Review the addition again.");
+                }
+            }
+            member_add::Next::Add(body, users, existing, revision) => {
+                if self.submit(body, Request::CreateGroup(revision), send) {
+                    self.group_create.add_submitted(revision, users, existing);
+                } else {
+                    self.group_create
+                        .add_invalid("The addition was not sent. Review it again.");
+                }
+            }
+            member_add::Next::Done(notice) => self.group_create.add_done(notice),
+            member_add::Next::Invalid(notice) => self.group_create.add_invalid(notice),
+        }
+    }
+
+    fn removal_user(&self, user: i64) -> Option<&UserSummary> {
+        let actor = self.journal.as_ref()?.owner();
+        if actor <= 0 || user <= 0 || actor == user {
+            return None;
+        }
+        self.users
+            .get(&user)
+            .filter(|row| row.regular_accessible && !row.name.trim().is_empty())
+    }
+
+    fn removal_target_current(&self, target: member_remove::Target) -> bool {
+        self.group_creation_available()
+            && self.search_online
+            && self.history.chat == target.chat
+            && self
+                .journal
+                .as_ref()
+                .is_some_and(|journal| journal.owner() == target.actor)
+            && self.removal_user(target.user).is_some()
+            && self
+                .catalog
+                .0
+                .get(&target.chat)
+                .and_then(chat_details::Group::for_chat)
+                == Some(target.group)
+    }
+
+    fn remove_member(
+        &mut self,
+        action: member_remove::Action,
+        send: &mut impl FnMut(Value) -> u64,
+    ) {
+        use member_remove::Action as Remove;
+        match action {
+            Remove::Cancel(revision) => self.member_removal.cancel(revision),
+            Remove::Review { chat, roster, user }
+                if self.group_creation_available()
+                    && self.search_online
+                    && !self.group_create.is_open() =>
+            {
+                let Some(current) = self.details_chat().filter(|current| {
+                    current.id == chat
+                        && self.chat_details.may_review_removal(current, roster, user)
+                }) else {
+                    return;
+                };
+                let Some(group) = chat_details::Group::for_chat(current) else {
+                    return;
+                };
+                let Some(name) = self.removal_user(user).map(|row| row.name.clone()) else {
+                    return;
+                };
+                let actor = self.journal.as_ref().map_or(0, drafts::Journal::owner);
+                self.member_removal.review(
+                    member_remove::Target {
+                        chat,
+                        group,
+                        actor,
+                        user,
+                    },
+                    name,
+                );
+            }
+            Remove::Confirm(revision)
+                if self
+                    .member_removal
+                    .target()
+                    .is_some_and(|target| self.removal_target_current(target)) =>
+            {
+                let next = self.member_removal.confirm(revision);
+                self.submit_removal(next, send);
+            }
+            _ => {}
+        }
+    }
+
+    fn submit_removal(
+        &mut self,
+        next: Option<(Value, member_remove::Request)>,
+        send: &mut impl FnMut(Value) -> u64,
+    ) {
+        if let Some((body, request)) = next
+            && !self.submit(body, Request::MemberRemoval(request), send)
+        {
+            self.member_removal.send_failed(request);
+        }
+    }
+
     fn group_action(&mut self, action: group_create::Action, send: &mut impl FnMut(Value) -> u64) {
         use group_create::Action as Group;
         if matches!(action, Group::Close) {
@@ -778,6 +938,7 @@ impl Live {
         let owner = self.journal.as_ref().map_or(0, drafts::Journal::owner);
         match action {
             Group::Open if !self.group_create.is_open() => {
+                self.member_removal.close();
                 self.account_search.reset(false);
                 self.public_search.close();
                 self.invite.close();
@@ -785,6 +946,30 @@ impl Live {
                 self.chat_details.close();
                 self.contacts.reset(true);
                 self.group_create.open();
+            }
+            Group::OpenAdd(chat_id) if !self.group_create.is_open() && self.search_online => {
+                let target = self
+                    .details_chat()
+                    .filter(|chat| chat.id == chat_id && self.chat_details.can_add(chat))
+                    .and_then(|chat| {
+                        Some((
+                            member_add::Target {
+                                chat: chat.id,
+                                group: chat_details::Group::for_chat(chat)?,
+                            },
+                            chat.title.clone(),
+                        ))
+                    });
+                if let Some((target, title)) = target {
+                    self.member_removal.close();
+                    self.account_search.reset(false);
+                    self.public_search.close();
+                    self.invite.close();
+                    self.search.set_open(false);
+                    self.chat_details.close();
+                    self.contacts.reset(true);
+                    self.group_create.open_add(target, title);
+                }
             }
             Group::Select {
                 contacts,
@@ -815,6 +1000,9 @@ impl Live {
                     } else {
                         self.group_create.unavailable();
                     }
+                } else if self.group_create.target().is_some() {
+                    let next = self.group_create.begin_add(revision);
+                    self.advance_addition(next, send);
                 }
             }
             _ => {}
@@ -1073,6 +1261,8 @@ impl Live {
     }
 
     fn reset_topic_history(&mut self, topic: Option<i32>) {
+        self.member_removal.close();
+        self.close_group_creation();
         self.chat_details.close();
         self.search.set_open(false);
         self.public_search.close();
@@ -1648,6 +1838,10 @@ impl Live {
         if !self.shown && !matches!(action, Action::Send { .. }) {
             return;
         }
+        if let Action::RemoveMember(action) = action {
+            self.remove_member(action, send);
+            return;
+        }
         if let Action::Group(action) = action {
             self.group_action(action, send);
             return;
@@ -1744,11 +1938,17 @@ impl Live {
             | Action::PublicSearch(_)
             | Action::Invite(_)
             | Action::Group(_)
+            | Action::RemoveMember(_)
             | Action::PublicMembership { .. }
             | Action::CancelPublicMembership(_) => unreachable!(),
-            Action::ChatDetails(chat, false) if chat == active => self.chat_details.close(),
+            Action::ChatDetails(chat, false) if chat == active => {
+                self.member_removal.close();
+                self.chat_details.close();
+            }
             Action::ChatDetails(chat, true) if chat == active => {
+                self.member_removal.close();
                 if let Some(target) = self.details_chat().cloned() {
+                    self.close_group_creation();
                     self.search.set_open(false);
                     self.reaction_panel.close();
                     self.forward.close_picker();
@@ -1763,7 +1963,8 @@ impl Live {
                 }
             }
             Action::BrowseMembers(chat) | Action::MoreMembers(chat)
-                if chat == active
+                if !self.member_removal.is_open()
+                    && chat == active
                     && self.search_online
                     && self
                         .details_chat()
@@ -1780,6 +1981,8 @@ impl Live {
                 if self.destination() == Some(destination) && (!open || self.search_allowed()) =>
             {
                 if open {
+                    self.close_group_creation();
+                    self.member_removal.close();
                     self.chat_details.close();
                     self.reaction_panel.close();
                     self.forward.close_picker();
@@ -2475,6 +2678,8 @@ impl Live {
                 match request {
                     Request::Contacts(request) => self.contacts.timeout(*request),
                     Request::CreateGroup(revision) => self.group_create.timeout(*revision),
+                    Request::MemberRemoval(request) => self.member_removal.timeout(*request),
+                    Request::CheckAddition(request) => self.group_create.add_read_failed(*request, "Membership check timed out. Review the addition again."),
                     Request::ChatDetails(request) => self.chat_details.error(*request, "Telegram did not respond. Try again."),
                     Request::Invite(request) => self.invite.failed(*request, "Telegram did not respond. Review the invite again."),
                     Request::Public(request) => self.public_search.failed(*request, "Public lookup timed out. Try again when Telegram reconnects."),
@@ -2513,6 +2718,24 @@ impl Live {
     }
 
     pub fn event(&mut self, v: &Value, send: &mut impl FnMut(Value) -> u64) {
+        if let Some(target) = self.group_create.target() {
+            if (kind(v) == "updateChatHasProtectedContent"
+                && id(&v["chat_id"]) == target.chat
+                && v["has_protected_content"] != false)
+                || (kind(v) == "updateNewChat"
+                    && id(&v["chat"]["id"]) == target.chat
+                    && Chat::decode(&v["chat"])
+                        .as_ref()
+                        .and_then(chat_details::Group::for_chat)
+                        != Some(target.group))
+            {
+                self.close_group_creation();
+            } else {
+                let owner = self.journal.as_ref().map_or(0, drafts::Journal::owner);
+                self.group_create.membership_update(v, owner);
+            }
+        }
+        self.member_removal.update(v);
         self.chat_details.update(v);
         self.dirty |= self.public_search.update(v);
         self.revalidate_download(send);
@@ -2740,12 +2963,17 @@ impl Live {
                 if self.users.len() < CHAT_LIMIT * 2 || self.users.contains_key(&key) {
                     let first = limited(&user["first_name"], 80);
                     let last = limited(&user["last_name"], 80);
+                    let name: String = format!("{first} {last}").trim().into();
+                    let regular_accessible =
+                        kind(&user["type"]) == "userTypeRegular" && user["have_access"] == true;
+                    self.member_removal
+                        .user_changed(key, &name, regular_accessible);
                     self.users.insert(
                         key,
                         UserSummary {
-                            name: format!("{first} {last}").trim().into(),
-                            regular_forward_target: kind(&user["type"]) == "userTypeRegular"
-                                && user["have_access"] == true
+                            name,
+                            regular_accessible,
+                            regular_forward_target: regular_accessible
                                 && user["paid_message_star_count"].as_i64() == Some(0),
                         },
                     );
@@ -2840,6 +3068,13 @@ impl Live {
         {
             self.chat_details.close();
         }
+        if self
+            .member_removal
+            .target()
+            .is_some_and(|target| !self.removal_target_current(target))
+        {
+            self.member_removal.close();
+        }
         self.revalidate_forward();
         self.dirty = true;
     }
@@ -2854,6 +3089,34 @@ impl Live {
             return;
         }
         match req {
+            Request::MemberRemoval(request) => {
+                self.synchronize_panel_privacy();
+                if self
+                    .member_removal
+                    .target()
+                    .is_some_and(|target| self.removal_target_current(target))
+                {
+                    let next = self.member_removal.response(request, v);
+                    if self.member_removal.finished() {
+                        self.chat_details
+                            .invalidate("Refresh Details to check the current roster.");
+                    }
+                    self.submit_removal(next, send);
+                }
+                return;
+            }
+            Request::CheckAddition(request) => {
+                self.synchronize_panel_privacy();
+                if self
+                    .group_create
+                    .target()
+                    .is_some_and(|target| self.current_member_target(target))
+                {
+                    let next = self.group_create.add_checked(request, v);
+                    self.advance_addition(next, send);
+                }
+                return;
+            }
             Request::CreateGroup(revision) => {
                 self.synchronize_panel_privacy();
                 if self.group_creation_available() {

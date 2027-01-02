@@ -12,6 +12,8 @@ mod group_create;
 mod invite;
 mod live;
 mod live_ui;
+mod member_add;
+mod member_remove;
 mod notifications;
 mod pins;
 mod platform;
@@ -1017,6 +1019,41 @@ fn register_live_actions(ui: &MainWindow, app: &Rc<Application>) -> slint::Timer
     live_callback!(on_group_start, |app, ui, _pane| {
         app.visible.borrow_mut().pending.clear();
         app.live_action(&ui, Action::Group(group_create::Action::Open));
+    });
+    live_callback!(on_review_member_removal, |app, ui, pane, user, roster| {
+        if let Ok(roster) = roster.parse() {
+            app.live_action(
+                &ui,
+                Action::RemoveMember(member_remove::Action::Review {
+                    chat: key(pane.get_chat()),
+                    roster,
+                    user: key(user),
+                }),
+            );
+        }
+    });
+    live_callback!(on_cancel_member_removal, |app, ui, pane| {
+        if let Ok(token) = pane.get_member_removal_token().parse() {
+            app.live_action(
+                &ui,
+                Action::RemoveMember(member_remove::Action::Cancel(token)),
+            );
+        }
+    });
+    live_callback!(on_confirm_member_removal, |app, ui, pane| {
+        if let Ok(token) = pane.get_member_removal_token().parse() {
+            app.live_action(
+                &ui,
+                Action::RemoveMember(member_remove::Action::Confirm(token)),
+            );
+        }
+    });
+    live_callback!(on_add_members, |app, ui, pane| {
+        app.visible.borrow_mut().pending.clear();
+        app.live_action(
+            &ui,
+            Action::Group(group_create::Action::OpenAdd(key(pane.get_chat()))),
+        );
     });
     live_callback!(on_group_close, |app, ui, _pane| {
         app.live_action(&ui, Action::Group(group_create::Action::Close));

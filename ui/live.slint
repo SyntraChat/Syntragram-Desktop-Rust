@@ -15,7 +15,7 @@ export struct SearchRow { id: string, meta: string, body: string, outgoing: bool
 
 export enum NotificationAction { mute, unmute, mute-default, hide-previews, preview-default }
 
-export struct ChatMemberRow { name: string, role: string }
+export struct ChatMemberRow { name: string, role: string, remove-id: string, roster-revision: string }
 
 export global LiveUi {
     in property <[LiveChatRow]> chats;
@@ -70,6 +70,8 @@ export global LiveUi {
     in property <bool> public-streamer;
     in property <bool> details-available;
     in property <bool> details-open;
+    in property <bool> details-can-add;
+    callback add-members();
     in property <bool> details-busy;
     in property <string> details-summary;
     in property <string> details-posting;
@@ -80,6 +82,15 @@ export global LiveUi {
     callback chat-details(bool);
     callback browse-members;
     callback more-members;
+    in property <bool> member-removal-open;
+    in property <string> member-removal-token;
+    in property <string> member-removal-name;
+    in property <bool> member-removal-busy;
+    in property <bool> member-removal-confirmable;
+    in property <string> member-removal-notice;
+    callback review-member-removal(string, string);
+    callback cancel-member-removal();
+    callback confirm-member-removal();
     in property <int> public-result-revision;
     in-out property <int> public-query-revision;
     in-out property <string> public-query;
@@ -104,6 +115,8 @@ export global LiveUi {
     in property <bool> contacts-open;
     in property <bool> group-available;
     in property <bool> group-open;
+    in property <bool> group-adding;
+    in property <bool> group-single;
     in property <bool> group-busy;
     in property <bool> group-reviewed;
     in property <bool> group-finished;
@@ -401,7 +414,9 @@ component GroupCreation inherits Rectangle {
         HorizontalLayout {
             height: 36px; spacing: 6px;
             Label {
-                text: LiveUi.group-reviewed ? "Review new group" : "New basic group";
+                text: LiveUi.group-adding
+                    ? (LiveUi.group-reviewed ? "Review member additions" : "Add members")
+                    : (LiveUi.group-reviewed ? "Review new group" : "New basic group");
                 font-size: 16px * Theme.text-scale; font-weight: 700; horizontal-stretch: 1;
             }
             Action {
@@ -409,19 +424,23 @@ component GroupCreation inherits Rectangle {
                 clicked => { LiveUi.group-close(); }
             }
         }
-        if !LiveUi.group-reviewed && !LiveUi.group-finished : Field {
+        if !LiveUi.group-adding && !LiveUi.group-reviewed && !LiveUi.group-finished : Field {
             height: 38px;
             placeholder: "Group title";
             value <=> LiveUi.group-title;
         }
-        if LiveUi.group-reviewed : Label {
+        if LiveUi.group-reviewed || LiveUi.group-adding : Label {
             text: LiveUi.group-review-title;
             font-weight: 700; wrap: word-wrap;
         }
         if !LiveUi.group-finished : Label {
-            text: LiveUi.group-reviewed
-                ? "Creating this group adds the selected contacts. Telegram may prevent some from being added."
-                : "Find existing Telegram contacts in the left pane and select up to 10.";
+            text: LiveUi.group-adding
+                ? (LiveUi.group-reviewed
+                    ? "Add eligible selected contacts to the group shown above. Existing members are skipped."
+                    : (LiveUi.group-single ? "Select one existing Telegram contact." : "Select up to 10 existing Telegram contacts."))
+                : (LiveUi.group-reviewed
+                    ? "Creating this group adds the selected contacts. Telegram may prevent some from being added."
+                    : "Find existing Telegram contacts in the left pane and select up to 10.");
             color: Theme.muted; wrap: word-wrap;
         }
         if LiveUi.group-status != "" : Label { text: LiveUi.group-status; wrap: word-wrap; }
@@ -448,7 +467,9 @@ component GroupCreation inherits Rectangle {
                 clicked => { LiveUi.group-edit(); }
             }
             Action {
-                label: LiveUi.group-reviewed ? "Create group" : "Review group";
+                label: LiveUi.group-adding
+                    ? (LiveUi.group-reviewed ? "Add contacts" : "Review additions")
+                    : (LiveUi.group-reviewed ? "Create group" : "Review group");
                 strong: true; enabled: !LiveUi.group-busy;
                 clicked => {
                     if LiveUi.group-reviewed { LiveUi.group-confirm(); }
@@ -468,7 +489,7 @@ component ChatDetails inherits Rectangle {
             height: 36px; spacing: 6px;
             Label { text: "Chat details"; font-weight: 700; horizontal-stretch: 1; }
             Action {
-                label: "Refresh"; enabled: !LiveUi.details-busy;
+                label: "Refresh"; enabled: !LiveUi.details-busy && !LiveUi.member-removal-busy;
                 clicked => { LiveUi.chat-details(true); }
             }
             Action {
@@ -492,11 +513,15 @@ component ChatDetails inherits Rectangle {
         }
         HorizontalLayout {
             height: 34px; spacing: 6px; alignment: start;
-            if LiveUi.details-can-browse : Action {
+            if LiveUi.details-can-add && !LiveUi.member-removal-open : Action {
+                label: "Add members"; enabled: !LiveUi.details-busy;
+                clicked => { LiveUi.add-members(); }
+            }
+            if LiveUi.details-can-browse && !LiveUi.member-removal-open : Action {
                 label: "Browse members"; enabled: !LiveUi.details-busy;
                 clicked => { LiveUi.browse-members(); }
             }
-            if LiveUi.details-more : Action {
+            if LiveUi.details-more && !LiveUi.member-removal-open : Action {
                 label: "More members"; enabled: !LiveUi.details-busy;
                 clicked => { LiveUi.more-members(); }
             }
@@ -505,7 +530,35 @@ component ChatDetails inherits Rectangle {
         if LiveUi.details-notice != "" : Label {
             text: LiveUi.details-notice; color: Theme.muted; wrap: word-wrap;
         }
-        ListView {
+        if LiveUi.member-removal-notice != "" : Label {
+            text: LiveUi.member-removal-notice; wrap: word-wrap;
+        }
+        if LiveUi.member-removal-open : VerticalLayout {
+            spacing: 8px; padding: 8px;
+            if LiveUi.member-removal-name != "" : Label {
+                text: "Remove " + LiveUi.member-removal-name + " from " + LiveUi.title + "?";
+                font-weight: 700; wrap: word-wrap;
+            }
+            if LiveUi.member-removal-confirmable : Label {
+                text: "This removes the member from the group. Telegram may briefly ban them while processing the removal.";
+                color: Theme.muted; wrap: word-wrap;
+            }
+            if LiveUi.member-removal-busy : Label {
+                text: "Checking membership and waiting for Telegram…"; color: Theme.muted;
+            }
+            HorizontalLayout {
+                height: 36px; spacing: 7px; alignment: start;
+                if LiveUi.member-removal-confirmable : Action {
+                    label: "Confirm removal"; strong: true;
+                    clicked => { LiveUi.confirm-member-removal(); }
+                }
+                if !LiveUi.member-removal-busy : Action {
+                    label: LiveUi.member-removal-confirmable ? "Cancel" : "Done";
+                    clicked => { LiveUi.cancel-member-removal(); }
+                }
+            }
+        }
+        if !LiveUi.member-removal-open : ListView {
             vertical-stretch: 1; horizontal-scrollbar-policy: always-off;
             for member in LiveUi.detail-members : Rectangle {
                 width: parent.width; height: 44px * max(1, Theme.text-scale);
@@ -514,6 +567,11 @@ component ChatDetails inherits Rectangle {
                     alignment: start; padding: 8px; spacing: 10px;
                     Label { text: member.name; horizontal-stretch: 1; overflow: elide; }
                     Label { text: member.role; color: Theme.muted; }
+                    if member.remove-id != "" : Action {
+                        label: "Remove";
+                        accessible-label: "Review removal of " + member.name;
+                        clicked => { LiveUi.review-member-removal(member.remove-id, member.roster-revision); }
+                    }
                 }
             }
         }

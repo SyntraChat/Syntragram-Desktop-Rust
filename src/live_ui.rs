@@ -207,6 +207,7 @@ pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::V
         clear_details(&live);
         clear_group(&live);
         live.set_group_available(false);
+        live.set_details_can_add(false);
         live.set_details_available(false);
         live.set_find_allowed(false);
         live.set_find_pin(false);
@@ -403,6 +404,7 @@ pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::V
         clear_invite(&live);
     }
     apply_group(&live, &previous.group_create, &next.group_create);
+    live.set_details_can_add(next.can_add_members);
     let public = &next.public_search;
     if public.open() && ui.get_capture_state() == 0 {
         let reopening = !live.get_public_open();
@@ -960,6 +962,15 @@ pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::V
     }
     apply_search(ui, &live, &previous.search, &next.search);
     apply_details(&live, &previous.chat_details, &next.chat_details);
+    if next.chat_details.open && !live.get_public_streamer() {
+        let removal = &next.member_removal;
+        live.set_member_removal_open(removal.open);
+        live.set_member_removal_token(removal.token.to_string().into());
+        live.set_member_removal_name(removal.name.as_str().into());
+        live.set_member_removal_busy(removal.busy);
+        live.set_member_removal_confirmable(removal.confirmable);
+        live.set_member_removal_notice(removal.notice.into());
+    }
     let scroll = if chat_changed
         || previous.initial_history_epoch != next.initial_history_epoch
         || confirmed_here
@@ -1063,6 +1074,8 @@ pub fn clear_group(live: &LiveUi<'_>) {
         live.set_contact_query("".into());
     }
     live.set_group_open(false);
+    live.set_group_adding(false);
+    live.set_group_single(false);
     live.set_group_title("".into());
     live.set_group_review_title("".into());
     live.set_group_status("".into());
@@ -1086,6 +1099,8 @@ fn apply_group(
         live.set_group_title("".into());
     }
     live.set_group_open(true);
+    live.set_group_adding(next.adding);
+    live.set_group_single(next.single);
     live.set_group_busy(next.busy);
     live.set_group_reviewed(next.reviewed);
     live.set_group_finished(next.finished);
@@ -1106,6 +1121,10 @@ fn apply_group(
 }
 
 pub fn clear_details(live: &LiveUi<'_>) {
+    live.set_member_removal_open(false);
+    live.set_member_removal_token("".into());
+    live.set_member_removal_name("".into());
+    live.set_member_removal_notice("".into());
     live.set_details_open(false);
     live.set_details_busy(false);
     live.set_details_summary("".into());
@@ -1157,6 +1176,14 @@ fn apply_details(
             .map(|row| ChatMemberRow {
                 name: row.name.as_str().into(),
                 role: row.role.into(),
+                remove_id: row
+                    .removable
+                    .map_or_else(SharedString::default, |(id, _)| id.to_string().into()),
+                roster_revision: row
+                    .removable
+                    .map_or_else(SharedString::default, |(_, revision)| {
+                        revision.to_string().into()
+                    }),
             })
             .collect::<Vec<_>>();
         live.set_detail_members(ModelRc::new(VecModel::from(rows)));

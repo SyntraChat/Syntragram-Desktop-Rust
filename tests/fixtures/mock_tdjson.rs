@@ -14,6 +14,7 @@ use std::{
 
 const CHAT: i64 = 6_800_123_300;
 const DOCUMENT: &[u8] = b"Syntragram offline document fixture\n";
+static REMOVED_MEMBER: Mutex<bool> = Mutex::new(false);
 static REACTIONS: Mutex<[bool; 2]> = Mutex::new([false, true]);
 static PINNED_MESSAGE: Mutex<i64> = Mutex::new(10);
 static STUDIO_PAGES: Mutex<u32> = Mutex::new(0);
@@ -447,6 +448,63 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
                 .unwrap_or(1001);
             reply = json!({"@type":"user","id":id});
         }
+        "getChatMember" if std::env::var_os("SYNTRAGRAM_FIXTURE_MEMBER_REMOVE").is_some()
+            && request["chat_id"] == CHAT + 630
+            && matches!(request["member_id"]["user_id"].as_i64(), Some(72 | 73 | 1001)) =>
+        {
+            let user = request["member_id"]["user_id"].as_i64().unwrap();
+            assert_eq!(request["member_id"]["@type"], "messageSenderUser");
+            reply = match user {
+                1001 => {
+                    let mut member = details_member(user, "chatMemberStatusAdministrator");
+                    member["status"]["rights"]["can_restrict_members"] = json!(true);
+                    member
+                }
+                72 if *REMOVED_MEMBER.lock().unwrap() => details_member(user, "chatMemberStatusLeft"),
+                72 | 73 => details_member(user, "chatMemberStatusMember"),
+                _ => unreachable!(),
+            };
+        }
+        "setChatMemberStatus" => {
+            assert!(std::env::var_os("SYNTRAGRAM_FIXTURE_MEMBER_REMOVE").is_some());
+            assert_eq!(request["chat_id"], CHAT + 630);
+            assert_eq!(request["member_id"]["@type"], "messageSenderUser");
+            assert_eq!(request["status"], json!({"@type":"chatMemberStatusLeft"}));
+            if request["member_id"]["user_id"] == 72 {
+                let mut removed = REMOVED_MEMBER.lock().unwrap();
+                assert!(!*removed, "duplicate member-removal request");
+                *removed = true;
+                reply = json!({"@type":"ok"});
+                eprintln!("Offline fixture applied exactly one reviewed member removal.");
+            } else {
+                assert_eq!(request["member_id"]["user_id"], 73);
+                reply = json!({"@type":"error","code":403,"message":"CHAT_ADMIN_REQUIRED"});
+                eprintln!("Offline fixture denied the second supergroup member removal.");
+            }
+        }
+        "getChatMember" if matches!(request["chat_id"].as_i64(), Some(chat) if matches!(chat - CHAT, 630 | 631)) => {
+            let user = request["member_id"]["user_id"].as_i64().unwrap();
+            assert_eq!(request["member_id"]["@type"], "messageSenderUser");
+            assert!(matches!(user, 701 | 702 | 704));
+            reply = details_member(user, if user == 701 { "chatMemberStatusMember" } else { "chatMemberStatusLeft" });
+        }
+        "addChatMembers" => {
+            assert!(std::env::var_os("SYNTRAGRAM_FIXTURE_MEMBER_ADD").is_some());
+            assert_eq!(request["chat_id"], CHAT + 630);
+            assert_eq!(request["user_ids"], json!([702,704]));
+            reply = json!({"@type":"failedToAddMembers","failed_to_add_members":[
+                {"@type":"failedToAddMember","user_id":704,"premium_would_allow_invite":false,
+                 "premium_required_to_send_messages":false}]});
+            eprintln!("Offline fixture acknowledged exactly the reviewed eligible supergroup contacts.");
+        }
+        "addChatMember" => {
+            assert!(std::env::var_os("SYNTRAGRAM_FIXTURE_MEMBER_ADD").is_some());
+            assert_eq!(request["chat_id"], CHAT + 631);
+            assert_eq!(request["user_id"], 702);
+            assert_eq!(request["forward_limit"], 0);
+            reply = json!({"@type":"error","code":403,"message":"CHAT_ADMIN_REQUIRED"});
+            eprintln!("Offline fixture denied the basic-group addition.");
+        }
         "createNewBasicGroupChat" => {
             assert!(std::env::var_os("SYNTRAGRAM_FIXTURE_GROUP_CREATE").is_some());
             assert_eq!(request["user_ids"], json!([701,702]));
@@ -471,6 +529,7 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
                 Some("throttle") => {
                     json!({"@type":"error","code":429,"message":"Synthetic contact limit"})
                 }
+                Some("Add fixture") => json!({"@type":"users","total_count":3,"user_ids":[701,702,704]}),
                 Some("Aster" | "aster") => {
                     json!({"@type":"users","total_count":1,"user_ids":[701]})
                 }
@@ -478,11 +537,12 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
                 _ => json!({"@type":"users","total_count":0,"user_ids":[]}),
             };
         }
-        "getUser" if matches!(request["user_id"].as_i64(), Some(701..=703)) => {
+        "getUser" if matches!(request["user_id"].as_i64(), Some(701..=704)) => {
             let user = request["user_id"].as_i64().unwrap();
             let (first, last) = match user {
                 701 => ("Aster", "Orbit"),
                 702 => ("Echo", "Harbor"),
+                704 => ("Rowan", "Grove"),
                 _ => ("Unavailable", "Fixture"),
             };
             reply = json!({"@type":"user","id":user,"first_name":first,"last_name":last,
@@ -499,14 +559,38 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
                 json!({"@type":"error","code":403,"message":"Synthetic contact chat refusal"})
             };
         }
+        "getSupergroup" if request["supergroup_id"] == 9730 => {
+            reply = details_group(9730);
+            reply["status"] = json!({"@type":"chatMemberStatusAdministrator","rights":{
+                "can_invite_users":true,"can_post_messages":false,"can_restrict_members":true}});
+            reply["member_count"] = json!(52);
+        }
+        "getBasicGroup" if request["basic_group_id"] == 9731 => {
+            reply = json!({"@type":"basicGroup","id":9731,"member_count":8,"is_active":true,
+                "status":{"@type":"chatMemberStatusCreator","is_member":true}});
+        }
         "getSupergroup" if matches!(request["supergroup_id"].as_i64(), Some(9700 | 9701)) => {
             reply = details_group(request["supergroup_id"].as_i64().unwrap());
         }
         "getSupergroupFullInfo" => {
             let group = request["supergroup_id"].as_i64().unwrap();
-            assert!(matches!(group, 9700 | 9701));
+            assert!(matches!(group, 9700 | 9701 | 9730));
             reply = json!({"@type":"supergroupFullInfo","member_count":if group == 9700 {51} else {0},
-                "can_get_members":group == 9700,"has_hidden_members":group != 9700});
+                "can_get_members":group != 9701,"has_hidden_members":group == 9701});
+        }
+        "getSupergroupMembers" if request["supergroup_id"] == 9730 => {
+            assert!(std::env::var_os("SYNTRAGRAM_FIXTURE_MEMBER_REMOVE").is_some());
+            assert_eq!(request["offset"], 0);
+            assert_eq!(request["filter"]["@type"], "supergroupMembersFilterRecent");
+            assert_eq!(request["limit"], 25);
+            let mut members = vec![details_member(71,"chatMemberStatusCreator"),
+                details_member(74,"chatMemberStatusAdministrator"),
+                details_member(73,"chatMemberStatusMember"),
+                details_member(1001,"chatMemberStatusAdministrator")];
+            if !*REMOVED_MEMBER.lock().unwrap() {
+                members.insert(1, details_member(72,"chatMemberStatusMember"));
+            }
+            reply = json!({"@type":"chatMembers","total_count":members.len(),"members":members});
         }
         "getSupergroupMembers" => {
             assert_eq!(request["supergroup_id"], 9700);
@@ -527,6 +611,12 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
             reply = json!({"@type":"basicGroup","id":9702,"member_count":2,"is_active":true,
                 "status":{"@type":"chatMemberStatusRestricted","is_member":true,
                 "permissions":{"can_send_basic_messages":false}}});
+        }
+        "getBasicGroupFullInfo" if request["basic_group_id"] == 9731 => {
+            assert!(std::env::var_os("SYNTRAGRAM_FIXTURE_MEMBER_REMOVE").is_some());
+            reply = json!({"@type":"basicGroupFullInfo",
+                "members":[details_member(1001,"chatMemberStatusCreator"),
+                           details_member(72,"chatMemberStatusMember")]});
         }
         "getBasicGroupFullInfo" => {
             assert_eq!(request["basic_group_id"], 9702);
@@ -727,10 +817,33 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
                         }}));
                     }
                 }
+                if std::env::var_os("SYNTRAGRAM_FIXTURE_MEMBER_REMOVE").is_some() {
+                    for (user, name) in [(71,"Juniper Atlas"),(72,"Sable Field"),(73,"Coral Dune"),(74,"Wren Summit"),(1001,"Fixture Operator")] {
+                        event(json!({"@type":"updateUser","user":{"@type":"user","id":user,"have_access":true,
+                            "first_name":name,"last_name":"","type":{"@type":"userTypeRegular"},"have_access":true}}));
+                    }
+                }
+                if std::env::var_os("SYNTRAGRAM_FIXTURE_MEMBER_ADD").is_some()
+                    || std::env::var_os("SYNTRAGRAM_FIXTURE_MEMBER_REMOVE").is_some() {
+                    for (offset, title) in [(630,"Fixture volunteer group"), (631,"Fixture local circle")] {
+                        let chat_type = if offset == 630 {
+                            json!({"@type":"chatTypeSupergroup","supergroup_id":9730,"is_channel":false})
+                        } else {
+                            json!({"@type":"chatTypeBasicGroup","basic_group_id":9731})
+                        };
+                        event(json!({"@type":"updateNewChat","chat":{
+                            "id":CHAT+offset,"title":title,"type":chat_type,
+                            "has_protected_content":false,"view_as_topics":false,
+                            "notification_settings":notifications(),
+                            "permissions":{"can_send_basic_messages":true},
+                            "positions":[{"list":{"@type":"chatListMain"},"order":9230-offset+630}]
+                        }}));
+                    }
+                }
                 if std::env::var_os("SYNTRAGRAM_FIXTURE_CHAT_DETAILS").is_some() {
                     for (user, name) in [(71,"Juniper Atlas"),(72,"Sable Field"),(73,"Coral Dune")] {
                         event(json!({"@type":"updateUser","user":{"@type":"user","id":user,
-                            "first_name":name,"last_name":"","type":{"@type":"userTypeRegular"}}}));
+                            "first_name":name,"last_name":"","type":{"@type":"userTypeRegular"},"have_access":true}}));
                     }
                     for (offset, title) in [(600,"Fixture neighborhood"),(601,"Fixture dispatch channel"),(602,"Fixture book club")] {
                         let chat_type = if offset == 602 {
@@ -833,7 +946,7 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
                 );
             }
         }
-        "getChatHistory" if request["chat_id"].as_i64().is_some_and(|chat| (600..=602).contains(&(chat - CHAT))) => {
+        "getChatHistory" if request["chat_id"].as_i64().is_some_and(|chat| (600..=602).contains(&(chat - CHAT)) || (630..=631).contains(&(chat - CHAT))) => {
             let mut row = message(27, "Synthetic group conversation", false);
             row["chat_id"] = request["chat_id"].clone();
             reply = json!({"@type":"messages","total_count":1,"messages":[row]});

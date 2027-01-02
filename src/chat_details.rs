@@ -24,7 +24,7 @@ impl Group {
             .or_else(|| chat.channel.map(Self::Channel))
     }
 
-    fn summary(self) -> Value {
+    pub fn summary(self) -> Value {
         match self {
             Self::Basic(group) => json!({"@type":"getBasicGroup","basic_group_id":group}),
             Self::Super(group) | Self::Channel(group) => {
@@ -50,7 +50,7 @@ impl Group {
         }
     }
 
-    fn id(self) -> i64 {
+    pub fn id(self) -> i64 {
         match self {
             Self::Basic(id) | Self::Super(id) | Self::Channel(id) => id,
         }
@@ -114,6 +114,8 @@ struct Policy {
     role: Role,
     active: bool,
     admins_post_only: bool,
+    can_invite: bool,
+    can_remove: bool,
 }
 
 impl Policy {
@@ -140,6 +142,8 @@ impl Policy {
             role: Role::decode(&value["status"]),
             active,
             admins_post_only,
+            can_invite: crate::member_add::may_invite(group, value),
+            can_remove: crate::member_remove::may_remove(group, value),
         })
     }
 
@@ -194,6 +198,7 @@ pub struct Request {
 pub struct Row {
     pub name: String,
     pub role: &'static str,
+    pub removable: Option<(i64, u64)>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -254,6 +259,30 @@ impl Panel {
 
     pub fn matches(&self, chat: &Chat) -> bool {
         Group::for_chat(chat).is_some_and(|group| self.active == Some((chat.id, group)))
+    }
+
+    pub fn can_add(&self, chat: &Chat) -> bool {
+        self.matches(chat)
+            && self.can_browse
+            && self.pending.is_none()
+            && self.policy.is_some_and(|policy| policy.can_invite)
+    }
+
+    fn can_remove(&self, chat: &Chat) -> bool {
+        self.matches(chat)
+            && self.can_browse
+            && self.pending.is_none()
+            && self.policy.is_some_and(|policy| policy.can_remove)
+    }
+
+    pub fn may_review_removal(&self, chat: &Chat, roster: u64, user: i64) -> bool {
+        self.revision == roster
+            && self.can_remove(chat)
+            && self
+                .rows
+                .iter()
+                .take(self.visible)
+                .any(|row| *row == (user, Role::Member))
     }
 
     pub fn browse(&mut self) -> Option<Submit> {
@@ -510,7 +539,17 @@ impl Panel {
         self.rows.len() - before
     }
 
+    #[cfg(test)]
     pub fn view(&self, chat: Option<&Chat>, name: impl Fn(i64) -> Option<String>) -> View {
+        self.view_with_removal(chat, name, |_| false)
+    }
+
+    pub fn view_with_removal(
+        &self,
+        chat: Option<&Chat>,
+        name: impl Fn(i64) -> Option<String>,
+        removable: impl Fn(i64) -> bool,
+    ) -> View {
         let mut view = View {
             available: chat.and_then(Group::for_chat).is_some(),
             ..View::default()
@@ -545,6 +584,8 @@ impl Panel {
                     .filter(|name| !name.trim().is_empty())
                     .unwrap_or_else(|| "Name unavailable".into()),
                 role: role.label(),
+                removable: (*role == Role::Member && self.can_remove(chat) && removable(*user))
+                    .then_some((*user, self.revision)),
             })
             .collect();
         view

@@ -53,6 +53,8 @@ Set `SYNTRAGRAM_FIXTURE_PINS=1` to load the older **Fixture release agenda** as 
 
 Set `SYNTRAGRAM_FIXTURE_ACCOUNT_SEARCH=1` and type `Lighthouse` in **Find loaded chats**. Local typing finds nothing and never calls the fixture’s server search. **Search Telegram** returns **Remote lighthouse** from Archive, outside the loaded catalog. Open the result and return to the original chat to check its draft. Any other query simulates a server rate limit.
 
+Set `SYNTRAGRAM_FIXTURE_MEMBER_ADD=1` in a saved offline profile. Open **Fixture volunteer group**, then **Details → Add members**. Search for `Add fixture` and select all three synthetic contacts. Review and confirm. The fixture checks the exact target and two eligible IDs, then reports one added, one failed, and one existing member. **Fixture local circle** tests a denied basic-group addition. The worker smoke runs with `SYNTRAGRAM_SMOKE_MEMBER_ADD=1`.
+
 Set `SYNTRAGRAM_FIXTURE_GROUP_CREATE=1` and open a saved fixture profile. Choose **New group** in Live, find **Aster Orbit** and **Echo Harbor**, and select both. Review the title `Complete fixture group` or `Partial fixture group`, then explicitly create. The synthetic response reports all selected contacts added or one missing. Confirm the original chat and unsent draft remain visible. Use `SYNTRAGRAM_SMOKE_GROUP_CREATE=1 sh tests/fixtures/release-smoke.sh` for stale review, duplicate confirmations, and the response checks.
 
 Set `SYNTRAGRAM_FIXTURE_CHAT_DETAILS=1` and open **Fixture neighborhood**, then **Details**. It reports 51 members and the current member role. **Browse members** and **More members** show a short synthetic roster with a duplicate and a former member filtered out, then stop at an empty page. **Fixture dispatch channel** should show the role but no member-browsing control. **Fixture book club** uses the basic-group roster and shows a restricted role. Return to the original group or toggle Streamer mode to check roster closure and draft preservation. Run `SYNTRAGRAM_SMOKE_CHAT_DETAILS=1 sh tests/fixtures/release-smoke.sh` for the matching offline worker checks.
@@ -146,3 +148,8 @@ For the Linux native window smoke, compile `mock_sdl_capture.c` as `libSDL2-2.0.
 ## QR authorization
 
 On Linux with private tmpfs storage under `/dev/shm` and no active swap, run `SYNTRAGRAM_SMOKE_QR=1 unshare -Urn -- sh tests/fixtures/release-smoke.sh`. The synthetic TDLib library checks explicit QR requests, replacement, replay and invalid links, Streamer revocation, transition through two-step verification, cancellation and rejection on saved profiles. Unit tests drive the display expiry directly. The fixture never connects to Telegram.
+
+
+## Remove a group member
+
+Set `SYNTRAGRAM_FIXTURE_MEMBER_REMOVE=1` in a saved offline profile. In **Fixture volunteer group**, open **Details → Browse members**, use **Remove** on **Sable Field**, review, and then choose **Confirm removal**. The fixture records a single exact write and reports that Sable left. Review **Coral Dune** in the same group to simulate a denial and verify that this member is still present. Basic groups remain read-only for removal. The owner and administrator rows have no Remove action. Run with `SYNTRAGRAM_SMOKE_MEMBER_REMOVE=1` to exercise the worker path.

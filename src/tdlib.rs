@@ -1210,6 +1210,165 @@ mod tests {
         action(Action::Open(CHAT));
         until_view(&|view| !view.live.history_busy && view.live.messages.len() >= 4);
 
+        if std::env::var_os("SYNTRAGRAM_FIXTURE_MEMBER_ADD").is_some() {
+            use crate::group_create::Action as Group;
+            let group_action = |command| action(Action::Group(command));
+            for (chat, users, expected) in [
+                (
+                    CHAT + 630,
+                    &[701, 702, 704][..],
+                    "1 added, 1 not added, and 1 already",
+                ),
+                (CHAT + 631, &[702][..], "rejected the additions"),
+            ] {
+                action(Action::Open(chat));
+                until_view(&|v| {
+                    v.live
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.id == chat)
+                        && !v.live.forum.active
+                });
+                assert!(worker.record_draft(chat, "Synthetic member-add draft"));
+                action(Action::ChatDetails(chat, true));
+                until_view(&|v| v.live.can_add_members);
+                group_action(Group::OpenAdd(chat));
+                until_view(&|v| v.live.group_create.open && v.live.group_create.adding);
+                action(Action::FindContacts("Add fixture".into()));
+                let contacts =
+                    until_view(&|v| !v.live.contacts.busy && v.live.contacts.rows.len() == 3);
+                let mut revision = contacts.live.group_create.revision;
+                for (index, user) in users.iter().enumerate() {
+                    group_action(Group::Select {
+                        contacts: contacts.live.contacts.token,
+                        revision,
+                        user: *user,
+                    });
+                    revision = until_view(&|v| v.live.group_create.members.len() == index + 1)
+                        .live
+                        .group_create
+                        .revision;
+                }
+                group_action(Group::Review {
+                    revision,
+                    title: String::new(),
+                });
+                let confirmed = until_view(&|v| v.live.group_create.reviewed)
+                    .live
+                    .group_create
+                    .revision;
+                group_action(Group::Confirm(revision));
+                group_action(Group::Confirm(confirmed));
+                group_action(Group::Confirm(confirmed));
+                let result = until_view(&|v| v.live.group_create.finished);
+                assert!(
+                    result.live.group_create.status.contains(expected),
+                    "{}",
+                    result.live.group_create.status
+                );
+                assert_eq!(result.live.active.as_ref().unwrap().id, chat);
+                assert_eq!(
+                    result
+                        .live
+                        .drafts
+                        .saved
+                        .as_ref()
+                        .unwrap()
+                        .get(&chat.into())
+                        .unwrap(),
+                    "Synthetic member-add draft"
+                );
+                worker.set_streamer(true);
+                until_view(&|v| !v.live.group_create.open && !v.live.group_create.available);
+                worker.set_streamer(false);
+                until_view(&|v| v.live.group_create.available);
+            }
+            action(Action::Open(CHAT));
+            until_view(&|v| {
+                v.live.active.as_ref().is_some_and(|c| c.id == CHAT) && !v.live.history_busy
+            });
+        }
+
+        if std::env::var_os("SYNTRAGRAM_FIXTURE_MEMBER_REMOVE").is_some() {
+            use crate::member_remove::Action as Remove;
+            let removal = |command| action(Action::RemoveMember(command));
+            let chat = CHAT + 630;
+            for (user, name, expected) in [
+                (72, "Sable Field", "no longer a member"),
+                (73, "Coral Dune", "still a member"),
+            ] {
+                let review = || {
+                    action(Action::Open(chat));
+                    until_view(&|v| {
+                        v.live.active.as_ref().is_some_and(|c| c.id == chat) && !v.live.forum.active
+                    });
+                    action(Action::ChatDetails(chat, true));
+                    until_view(&|v| v.live.chat_details.can_browse);
+                    action(Action::BrowseMembers(chat));
+                    let view = until_view(&|v| {
+                        v.live
+                            .chat_details
+                            .rows
+                            .iter()
+                            .any(|row| row.removable.is_some())
+                    });
+                    let targets: Vec<_> = view
+                        .live
+                        .chat_details
+                        .rows
+                        .iter()
+                        .filter_map(|row| row.removable)
+                        .collect();
+                    assert!(targets.iter().all(|(id, _)| matches!(id, 72 | 73)));
+                    let (_, roster) = targets.into_iter().find(|(id, _)| *id == user).unwrap();
+                    removal(Remove::Review {
+                        chat,
+                        roster: roster.wrapping_sub(1),
+                        user,
+                    });
+                    removal(Remove::Review {
+                        chat,
+                        roster,
+                        user: 74,
+                    });
+                    removal(Remove::Review { chat, roster, user });
+                    let review = until_view(&|v| v.live.member_removal.open);
+                    assert_eq!(review.live.member_removal.name, name);
+                    review.live.member_removal.token
+                };
+                let stale = review();
+                worker.set_streamer(true);
+                until_view(&|v| !v.live.member_removal.open && !v.live.group_create.available);
+                removal(Remove::Confirm(stale));
+                worker.set_streamer(false);
+                until_view(&|v| v.live.group_create.available);
+                let revision = review();
+                assert!(worker.record_draft(chat, "Synthetic member-removal draft"));
+                removal(Remove::Confirm(stale));
+                removal(Remove::Confirm(revision));
+                removal(Remove::Confirm(revision));
+                let result = until_view(&|v| v.live.member_removal.notice.contains(expected));
+                assert_eq!(result.live.active.as_ref().unwrap().id, chat);
+                assert_eq!(
+                    result
+                        .live
+                        .drafts
+                        .saved
+                        .as_ref()
+                        .unwrap()
+                        .get(&chat.into())
+                        .unwrap(),
+                    "Synthetic member-removal draft"
+                );
+                removal(Remove::Cancel(revision));
+                until_view(&|v| !v.live.member_removal.open);
+            }
+            action(Action::Open(CHAT));
+            until_view(&|v| {
+                v.live.active.as_ref().is_some_and(|c| c.id == CHAT) && !v.live.history_busy
+            });
+        }
+
         if std::env::var_os("SYNTRAGRAM_FIXTURE_GROUP_CREATE").is_some() {
             use crate::group_create::Action as Group;
             assert!(worker.record_draft(CHAT, "Synthetic group creation draft"));

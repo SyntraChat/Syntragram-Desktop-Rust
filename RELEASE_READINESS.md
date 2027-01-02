@@ -36,11 +36,21 @@ The pinned TDLib 1.8.72 schema requires the message database for `searchChatMess
 
 ## RC9 chat details
 
-The Details panel reads current group or channel membership, the Telegram-reported member count when available, and posting permissions. Roster browsing is separate and limited to active members with server-authorized access. Channel subscriber lists require administration. Syntragram withholds hidden rosters from non-administrators, excludes protected chats from the panel, and clears roster data when access changes. A stable conversation and draft remain underneath the panel. Mute and Unmute use the existing Telegram chat settings flow. Invite/removal controls and channel publishing still require separate work and live validation.
+The Details panel reads current group or channel membership, the Telegram-reported member count when available, and posting permissions. Roster browsing is separate and limited to active members with server-authorized access. Channel subscriber lists require administration. Syntragram withholds hidden rosters from non-administrators, excludes protected chats from the panel, and clears roster data when access changes. A stable conversation and draft remain underneath the panel. Mute and Unmute use the existing Telegram chat settings flow. Channel publishing remains outside this preview.
 
 ## RC10 basic group creation
 
 A verified saved profile can select up to 10 eligible personal contacts and separately review and confirm the title and members. The pinned TDLib result reports which selected users could not be added. Syntragram stays in the original conversation and sends no follow-up requests to add or contact missing members. Confirmed creation produces Telegram's standard group service event. Closing or hiding a pending request invalidates the review and prevents another creation in the same session. An unconfirmed submission is never automatically replayed. Outcome and selected contacts stay in memory. After restarting, inspect the Telegram chat list before starting over. Real-server creation and permission behavior remain pending.
+
+## RC11 member additions
+
+Eligible saved profiles can review and add existing personal contacts to a basic group or supported supergroup. The Details panel requires a current owner or administrator with invite rights and roster access. After confirmation, TDLib checks each selected contact individually, skips existing members, and rechecks the account’s role before sending. Basic groups take one contact with a zero history-forward limit. Supergroups take at most ten. Protected chats, channels, special supergroups, and unverified targets are gated. Membership-only check failures never submit the write. Ambiguous write outcomes prevent another addition for the current session. Check Telegram membership before attempting the same action after restart. Live addition behavior remains unverified.
+
+## RC12 member removal
+
+A verified saved profile can select a regular user already visible in a Telegram-authorized roster and separately confirm removal. Eligible actors are ordinary supergroup owners or administrators with restriction rights. Basic-group removal stays disabled because TDLib 1.8.72 can answer membership checks from cached data in basic groups. TDLib checks the group, acting account and exact target before requesting `chatMemberStatusLeft`, then reads the target’s membership. The UI explains that TDLib may briefly ban and then unban a supergroup member during removal. A timeout, mismatched verification or remaining ban prevents another removal in the same session. After restarting, check the target’s membership before retrying. No removal is replayed automatically. Synthetic verification covers the request and response path. Server role changes and real removal still require controlled live validation.
+
+Published RC10 passed native Windows and Ubuntu CI. That result covers commit [944e5ad](https://github.com/SyntraChat/Syntragram-Desktop-Rust/commit/944e5ad334bbca5a9395e43d53ab6b42ec3a57aa) and [run 53250741714](https://github.com/SyntraChat/Syntragram-Desktop-Rust/actions/runs/53250741714). The RC12 app still needs full Windows CI and a runtime check.
 
 ## Offline release smoke
 
