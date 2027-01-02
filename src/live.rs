@@ -1,6 +1,6 @@
 use crate::{
-    account_search, composer, contacts, drafts, forum, forwarding, invite, pins, public_search,
-    reactions, search, transfer,
+    account_search, chat_details, composer, contacts, drafts, forum, forwarding, invite, pins,
+    public_search, reactions, search, transfer,
 };
 use serde_json::{Value, json};
 use std::{
@@ -54,6 +54,9 @@ pub enum Action {
         chat: i64,
     },
     Older(i64),
+    ChatDetails(i64, bool),
+    BrowseMembers(i64),
+    MoreMembers(i64),
     ForumTopics(i64),
     ForumSelect(i64, i32),
     Target(Destination, i64),
@@ -90,11 +93,11 @@ pub enum Action {
     Notify(i64, NotificationChange),
     Archive(i64),
     Viewed(i64, Vec<i64>),
-    SearchOpen(i64, bool),
-    SearchQuery(i64, String),
-    SearchOlder(i64),
-    SearchHit(i64, i64),
-    SearchBack(i64),
+    SearchOpen(Destination, bool),
+    SearchQuery(Destination, String, bool),
+    SearchOlder(Destination),
+    SearchHit(Destination, i64),
+    SearchBack(Destination),
     Attach {
         destination: Destination,
         path: PathBuf,
@@ -221,6 +224,7 @@ pub struct View {
     pub can_send_audio: bool,
     pub can_send_voice: bool,
     pub chat_controls_busy: bool,
+    pub chat_details: chat_details::View,
     pub search: search::View,
 }
 
@@ -266,6 +270,7 @@ enum Request {
         generation: u64,
     },
     Search(search::Request),
+    ChatDetails(chat_details::Request),
     Open {
         generation: u64,
     },
@@ -319,6 +324,11 @@ pub struct Live {
     dirty: bool,
     transfer: transfer::Transfer,
     search: search::Search,
+    chat_details: chat_details::Panel,
+    search_database: bool,
+    search_online: bool,
+    panel_privacy: Arc<crate::playback::Privacy>,
+    panel_privacy_stamp: u64,
 }
 
 impl Live {
@@ -401,9 +411,43 @@ impl Live {
     }
 
     pub fn audio_privacy(&mut self, privacy: Arc<crate::playback::Privacy>) {
+        self.panel_privacy = privacy.clone();
         self.public_search.set_privacy(privacy.clone());
         self.invite.set_privacy(privacy.clone());
         self.transfer.audio_privacy(privacy);
+    }
+
+    pub fn set_search_database(&mut self, enabled: bool) {
+        self.search_database = enabled;
+    }
+
+    pub fn search_connection(&mut self, online: bool) {
+        self.search_online = online;
+        if !online {
+            self.search.connection_lost();
+            self.chat_details.close();
+        }
+        self.dirty = true;
+    }
+
+    fn synchronize_panel_privacy(&mut self) {
+        let stamp = self.panel_privacy.stamp();
+        if stamp != self.panel_privacy_stamp {
+            self.panel_privacy_stamp = stamp;
+            self.search.set_open(false);
+            self.chat_details.close();
+            self.dirty = true;
+        }
+    }
+
+    fn search_allowed(&self) -> bool {
+        self.destination().is_some()
+            && !self.panel_privacy.blocked()
+            && self
+                .catalog
+                .0
+                .get(&self.history.chat)
+                .is_some_and(|chat| !chat.protected)
     }
 
     pub fn set_recording_focus(&mut self, focus: Arc<crate::recording::Focus>) {
@@ -677,15 +721,46 @@ impl Live {
             can_send_photo: self.media_target(drafts::Media::Photo).is_some(),
             can_send_video: self.media_target(drafts::Media::Video).is_some(),
             can_send_audio: self.media_target(drafts::Media::Audio).is_some(),
+            chat_details: self.chat_details.view(self.details_chat(), |id| {
+                self.users.get(&id).map(|user| user.name.clone())
+            }),
             can_send_voice: self.media_target(drafts::Media::Voice).is_some(),
             chat_controls_busy: self.chat_controls_busy(self.history.chat),
-            search: self.search.snapshot(self.search_busy()),
+            search: self.search.snapshot(
+                self.search_busy(),
+                self.search_database && self.search_online,
+                self.search_allowed(),
+                self.search_online,
+            ),
         }
     }
 
     pub fn dirty(&mut self) -> bool {
         let changes = self.transfer.changed();
         std::mem::take(&mut self.dirty) || changes
+    }
+
+    fn details_chat(&self) -> Option<&Chat> {
+        if !self.shown || self.panel_privacy.blocked() {
+            return None;
+        }
+        self.catalog
+            .0
+            .get(&self.history.chat)
+            .filter(|chat| chat_details::Group::for_chat(chat).is_some())
+    }
+
+    fn submit_details(
+        &mut self,
+        next: Option<(Value, chat_details::Request)>,
+        send: &mut impl FnMut(Value) -> u64,
+    ) {
+        if let Some((body, request)) = next
+            && !self.submit(body, Request::ChatDetails(request), send)
+        {
+            self.chat_details
+                .error(request, "Telegram is busy. Try again shortly.");
+        }
     }
 
     fn search_busy(&self) -> bool {
@@ -917,6 +992,8 @@ impl Live {
     }
 
     fn reset_topic_history(&mut self, topic: Option<i32>) {
+        self.chat_details.close();
+        self.search.set_open(false);
         self.public_search.close();
         self.invite.close();
         self.transfer.discard_preparation();
@@ -1414,6 +1491,7 @@ impl Live {
     }
 
     fn close_chat(&mut self, send: &mut impl FnMut(Value) -> u64) {
+        self.chat_details.close();
         self.stop_audio();
         self.cancel_download(send);
         if self.history.chat == 0 {
@@ -1472,6 +1550,7 @@ impl Live {
     }
 
     pub fn action(&mut self, action: Action, send: &mut impl FnMut(Value) -> u64) {
+        self.synchronize_panel_privacy();
         self.notice = "";
         self.dirty = true;
         if let Action::Show(shown) = action {
@@ -1536,6 +1615,14 @@ impl Live {
                     | Action::Older(_)
                     | Action::ForumTopics(_)
                     | Action::ForumSelect(_, _)
+                    | Action::ChatDetails(..)
+                    | Action::BrowseMembers(_)
+                    | Action::MoreMembers(_)
+                    | Action::SearchOpen(..)
+                    | Action::SearchQuery(..)
+                    | Action::SearchOlder(_)
+                    | Action::SearchHit(..)
+                    | Action::SearchBack(_)
                     | Action::Target(_, _)
                     | Action::Send { .. }
                     | Action::OpenRecovery
@@ -1573,29 +1660,85 @@ impl Live {
             | Action::Invite(_)
             | Action::PublicMembership { .. }
             | Action::CancelPublicMembership(_) => unreachable!(),
-            Action::SearchOpen(chat, open) if chat == active && chat != 0 => {
+            Action::ChatDetails(chat, false) if chat == active => self.chat_details.close(),
+            Action::ChatDetails(chat, true) if chat == active => {
+                if let Some(target) = self.details_chat().cloned() {
+                    self.search.set_open(false);
+                    self.reaction_panel.close();
+                    self.forward.close_picker();
+                    self.transfer.discard_preparation();
+                    let next = self.chat_details.open(&target);
+                    if self.search_online {
+                        self.submit_details(next, send);
+                    } else {
+                        self.chat_details
+                            .invalidate("Telegram is offline. Refresh details after reconnecting.");
+                    }
+                }
+            }
+            Action::BrowseMembers(chat) | Action::MoreMembers(chat)
+                if chat == active
+                    && self.search_online
+                    && self
+                        .details_chat()
+                        .is_some_and(|chat| self.chat_details.matches(chat)) =>
+            {
+                let next = if matches!(action, Action::BrowseMembers(_)) {
+                    self.chat_details.browse()
+                } else {
+                    self.chat_details.more()
+                };
+                self.submit_details(next, send);
+            }
+            Action::SearchOpen(destination, open)
+                if self.destination() == Some(destination) && (!open || self.search_allowed()) =>
+            {
                 if open {
+                    self.chat_details.close();
                     self.reaction_panel.close();
                     self.forward.close_picker();
                     self.transfer.discard_preparation();
                 }
                 self.search.set_open(open)
             }
-            Action::SearchQuery(chat, query)
-                if chat == active && self.search.is_open() && !self.search_busy() =>
+            Action::SearchQuery(destination, query, loaded)
+                if self.destination() == Some(destination)
+                    && self.search_allowed()
+                    && self.search.is_open()
+                    && !self.search_busy() =>
             {
-                let request = self.search.begin(chat, &query);
+                let mode = if loaded || !self.search_online {
+                    search::Mode::Loaded
+                } else if self.search_database {
+                    search::Mode::Telegram
+                } else {
+                    search::Mode::History
+                };
+                let request = self.search.begin(&self.history, &query, mode);
                 self.submit_search(request, send);
             }
-            Action::SearchOlder(chat) if chat == active && !self.search_busy() => {
-                let request = self.search.scan(chat);
+            Action::SearchOlder(destination)
+                if self.destination() == Some(destination)
+                    && self.search_allowed()
+                    && self.search_online
+                    && !self.search_busy() =>
+            {
+                let request = self.search.scan(&self.history);
                 self.submit_search(request, send);
             }
-            Action::SearchHit(chat, target) if chat == active && !self.search_busy() => {
-                let request = self.search.open_context(chat, target);
+            Action::SearchHit(destination, target)
+                if self.destination() == Some(destination)
+                    && self.search_allowed()
+                    && !self.search_busy() =>
+            {
+                let request = self
+                    .search
+                    .open_context(&self.history, target, self.search_online);
                 self.submit_search(request, send);
             }
-            Action::SearchBack(chat) if chat == active && self.search.is_open() => {
+            Action::SearchBack(destination)
+                if self.destination() == Some(destination) && self.search.is_open() =>
+            {
                 self.search.back()
             }
             Action::Attach { destination, path }
@@ -2089,17 +2232,18 @@ impl Live {
             Action::OpenPin(chat, message)
                 if chat == active
                     && self.pin_chat().is_some()
+                    && self.search_allowed()
                     && self
                         .pins
                         .entry
                         .as_ref()
                         .is_some_and(|entry| entry.id == message && entry.summary.is_some()) =>
             {
-                if !self.search.is_open() {
+                if !self.search.is_open() && !self.chat_details.is_open() {
                     self.reaction_panel.close();
                     self.forward.close_picker();
                     self.transfer.discard_preparation();
-                    let request = self.search.open_pin(chat, message);
+                    let request = self.search.open_pin(&self.history, message);
                     self.submit_search(request, send);
                 }
             }
@@ -2143,7 +2287,9 @@ impl Live {
                     send,
                 );
             }
-            Action::Viewed(chat, messages) if chat == active && chat != 0 => {
+            Action::Viewed(chat, messages)
+                if chat == active && chat != 0 && !self.chat_details.is_open() =>
+            {
                 let ids: Vec<_> = messages
                     .into_iter()
                     .filter(|item| {
@@ -2212,6 +2358,7 @@ impl Live {
     }
 
     pub fn timeout(&mut self, now: Instant) {
+        self.synchronize_panel_privacy();
         self.dirty |= self.public_search.tick(now) | self.invite.tick(now);
         if self.write.as_ref().is_some_and(|write| now >= write.until) {
             self.finish_write(composer::Outcome::Unconfirmed);
@@ -2238,6 +2385,7 @@ impl Live {
                 }
                 match request {
                     Request::Contacts(request) => self.contacts.timeout(*request),
+                    Request::ChatDetails(request) => self.chat_details.error(*request, "Telegram did not respond. Try again."),
                     Request::Invite(request) => self.invite.failed(*request, "Telegram did not respond. Review the invite again."),
                     Request::Public(request) => self.public_search.failed(*request, "Public lookup timed out. Try again when Telegram reconnects."),
                     Request::AccountQuery(token) if self.account_search.accepts(*token) => {
@@ -2275,6 +2423,7 @@ impl Live {
     }
 
     pub fn event(&mut self, v: &Value, send: &mut impl FnMut(Value) -> u64) {
+        self.chat_details.update(v);
         self.dirty |= self.public_search.update(v);
         self.revalidate_download(send);
         if self.transfer.mismatched_upload_update(v) {
@@ -2469,7 +2618,7 @@ impl Live {
                     if chat.id == active {
                         self.pins.entry = None;
                         self.pins.invalidate();
-                        if chat.protected && self.search.is_pinned() {
+                        if chat.protected {
                             self.search.set_open(false);
                         }
                     }
@@ -2540,7 +2689,7 @@ impl Live {
                 }
                 if chat == active {
                     self.invalidate_pin_entry(mid);
-                    self.search.edit_content(mid, &v["new_content"]);
+                    self.search.message_changed(mid, self.search_busy());
                     if let Some(row) = self.history.items.get_mut(&mid) {
                         row.update_content(&v["new_content"]);
                     }
@@ -2593,6 +2742,13 @@ impl Live {
                 return;
             }
         }
+        if self.chat_details.is_open()
+            && self
+                .details_chat()
+                .is_none_or(|chat| !self.chat_details.matches(chat))
+        {
+            self.chat_details.close();
+        }
         self.revalidate_forward();
         self.dirty = true;
     }
@@ -2600,10 +2756,24 @@ impl Live {
     fn response(&mut self, req: Request, v: &Value, send: &mut impl FnMut(Value) -> u64) {
         self.dirty = true;
         if let Request::Search(request) = req {
-            self.search.response(request, v, &self.history);
+            self.synchronize_panel_privacy();
+            if self.search_allowed() {
+                self.search.response(request, v, &self.history);
+            }
             return;
         }
         match req {
+            Request::ChatDetails(request) => {
+                self.synchronize_panel_privacy();
+                if self
+                    .details_chat()
+                    .is_some_and(|chat| self.chat_details.matches(chat))
+                {
+                    let next = self.chat_details.response(request, v);
+                    self.submit_details(next, send);
+                }
+                return;
+            }
             Request::Invite(request) => {
                 let request = self.invite.response(request, v);
                 self.submit_invite(request, send);
@@ -2928,7 +3098,16 @@ mod tests {
             },
             &mut send,
         );
-        live.action(Action::SearchOpen(chat, true), &mut send);
+        live.action(
+            Action::SearchOpen(
+                Destination {
+                    chat,
+                    topic: Some(1),
+                },
+                true,
+            ),
+            &mut send,
+        );
         assert_eq!(ticket(), count);
         assert!(live.snap().write_status.contains("Sending is unavailable"));
 
@@ -3582,7 +3761,13 @@ mod tests {
             &mut send,
         );
         assert!(!live.snap().search.context[0].body.contains("hidden"));
-        live.action(Action::SearchBack(2), &mut send);
+        live.action(
+            Action::SearchBack(Destination {
+                chat: 2,
+                topic: None,
+            }),
+            &mut send,
+        );
         assert!(!live.snap().search.open);
     }
 

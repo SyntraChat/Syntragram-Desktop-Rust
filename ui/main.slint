@@ -80,6 +80,7 @@ export component MainWindow inherits Window {
     in property <string> api-hash-status;
     in property <bool> setup-running;
     in-out property <string> runtime-path;
+    in-out property <bool> message-search-cache;
     in-out property <string> runtime-status: "Check your TDLib runtime before connecting.";
     in property <string> connection: "Disconnected";
     in property <string> auth-label;
@@ -512,6 +513,19 @@ export component MainWindow inherits Window {
                             Label { text: "Launcher credentials"; font-weight: 700; }
                             Label { text: root.api-id-status; color: Theme.muted; wrap: word-wrap; }
                             Label { text: root.api-hash-status; color: Theme.muted; wrap: word-wrap; }
+                            HorizontalLayout {
+                                alignment: start;
+                                Action {
+                                    label: root.message-search-cache ? "Telegram message search: on" : "Telegram message search: off";
+                                    selected: root.message-search-cache;
+                                    enabled: !root.setup-running;
+                                    clicked => { root.message-search-cache = !root.message-search-cache; }
+                                }
+                            }
+                            Label {
+                                text: "Enabling search uses TDLib’s encrypted message database. Saved profiles can retain message history on this device. This choice applies to the next session only. Temporary QR sessions keep the message database off.";
+                                color: Theme.muted; wrap: word-wrap;
+                            }
                         }
                         if !root.auth-started && !root.restart-required : HorizontalLayout {
                             alignment: start; spacing: 8px;

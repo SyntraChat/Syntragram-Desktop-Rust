@@ -1,5 +1,5 @@
 use crate::{
-    AccountChatRow, ForwardDestination, LiveChatRow, LiveListRow, LiveMessageRow,
+    AccountChatRow, ChatMemberRow, ForwardDestination, LiveChatRow, LiveListRow, LiveMessageRow,
     LiveReactionChoice, LiveTextPart, LiveUi, MainWindow, SearchRow, live, search, transfer,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
@@ -203,7 +203,10 @@ pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::V
         live.set_transfer_cancelable(false);
         live.set_transfer_percent(0);
         live.set_can_send(false);
-        live.set_finding(false);
+        clear_find(&live);
+        clear_details(&live);
+        live.set_details_available(false);
+        live.set_find_allowed(false);
         live.set_find_pin(false);
         live.set_pin_message_summary("".into());
         live.set_pin_message_target("".into());
@@ -212,9 +215,6 @@ pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::V
         live.set_pin_changing(false);
         live.set_pin_status("".into());
         live.set_pin_confirm_id("".into());
-        live.set_find_draft("".into());
-        live.set_matches(ModelRc::default());
-        live.set_find_context(ModelRc::default());
         live.set_messages(ModelRc::default());
         live.set_chats(ModelRc::default());
         live.set_catalog_input("".into());
@@ -956,6 +956,7 @@ pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::V
         live.set_pin_confirm_id("".into());
     }
     apply_search(ui, &live, &previous.search, &next.search);
+    apply_details(&live, &previous.chat_details, &next.chat_details);
     let scroll = if chat_changed
         || previous.initial_history_epoch != next.initial_history_epoch
         || confirmed_here
@@ -1052,7 +1053,89 @@ fn render_image(
     }
 }
 
+pub fn clear_details(live: &LiveUi<'_>) {
+    live.set_details_open(false);
+    live.set_details_busy(false);
+    live.set_details_summary("".into());
+    live.set_details_posting("".into());
+    live.set_details_notice("".into());
+    live.set_details_can_browse(false);
+    live.set_details_more(false);
+    live.set_detail_members(ModelRc::default());
+}
+
+fn apply_details(
+    live: &LiveUi<'_>,
+    old: &crate::chat_details::View,
+    next: &crate::chat_details::View,
+) {
+    live.set_details_available(next.available);
+    if live.get_public_streamer() || !next.open {
+        if old.open || live.get_details_open() {
+            clear_details(live);
+        }
+        return;
+    }
+    if old == next && live.get_details_open() {
+        return;
+    }
+    let count = next.count.map_or_else(
+        || "Count unavailable".into(),
+        |count| {
+            if next.category == "Channel" {
+                format!("{count} subscribers")
+            } else {
+                format!("{count} members")
+            }
+        },
+    );
+    live.set_details_open(true);
+    live.set_details_busy(next.busy);
+    live.set_details_summary(format!("{} · {} · {count}", next.category, next.role).into());
+    live.set_details_posting(next.posting.into());
+    live.set_details_notice(next.notice.into());
+    live.set_details_can_browse(next.can_browse);
+    live.set_details_more(next.more);
+    if old.rows != next.rows
+        || (live.get_detail_members().row_count() == 0 && !next.rows.is_empty())
+    {
+        let rows = next
+            .rows
+            .iter()
+            .map(|row| ChatMemberRow {
+                name: row.name.as_str().into(),
+                role: row.role.into(),
+            })
+            .collect::<Vec<_>>();
+        live.set_detail_members(ModelRc::new(VecModel::from(rows)));
+    }
+}
+
+pub fn clear_find(live: &LiveUi<'_>) {
+    live.set_finding(false);
+    live.set_find_draft("".into());
+    live.set_find_query("".into());
+    live.set_find_target("".into());
+    live.set_find_notice("".into());
+    live.set_matches(ModelRc::default());
+    live.set_find_context(ModelRc::default());
+}
+
 fn apply_search(ui: &MainWindow, live: &LiveUi<'_>, old: &search::View, next: &search::View) {
+    if live.get_public_streamer() {
+        return;
+    }
+    live.set_find_allowed(next.allowed);
+    live.set_find_online(next.online);
+    live.set_find_telegram(next.telegram);
+    live.set_find_mode(
+        match next.mode {
+            search::Mode::Loaded => "Loaded messages",
+            search::Mode::History => "History scan",
+            search::Mode::Telegram => "Telegram search",
+        }
+        .into(),
+    );
     let opening = !old.open && next.open;
     let returning = old.target != 0 && next.target == 0 && next.open;
     let closing = old.open && !next.open;

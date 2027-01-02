@@ -291,6 +291,7 @@ impl Worker {
         network: Network,
         startup: profiles::Startup,
         runtime_path: String,
+        message_search: bool,
         notifications: notifications::Dispatcher,
         publish: impl Fn(View) + Send + 'static,
     ) -> std::io::Result<Self> {
@@ -305,7 +306,7 @@ impl Worker {
             .spawn(move || {
                 let mut restart_required = false;
                 let status = run(
-                    (network, startup, runtime_path),
+                    (network, startup, runtime_path, message_search),
                     &rx,
                     &worker_cancel,
                     &worker_mailbox,
@@ -390,7 +391,7 @@ impl Drop for Worker {
 }
 
 fn run(
-    launch: (Network, profiles::Startup, String),
+    launch: (Network, profiles::Startup, String, bool),
     rx: &Receiver<Command>,
     cancel: &AtomicBool,
     mailbox: &Mailbox,
@@ -398,7 +399,8 @@ fn run(
     notifications: &notifications::Dispatcher,
     restart_required: &mut bool,
 ) -> Result<(), &'static str> {
-    let (network, startup, runtime_path) = launch;
+    let (network, startup, runtime_path, message_search) = launch;
+    let message_search = message_search && !matches!(startup, profiles::Startup::TemporaryQr);
     let new_profile = matches!(
         &startup,
         profiles::Startup::Profile {
@@ -470,6 +472,7 @@ fn run(
     publish(state.clone());
     let mut live_state = live::Live::with_transfer(transfer);
     live_state.audio_privacy(mailbox.audio_privacy.clone());
+    live_state.set_search_database(message_search);
     live_state.set_recording_focus(mailbox.recording_focus.clone());
     let mut notification_policy = notifications::Policy::default();
     let mut logout_deadline = None;
@@ -588,7 +591,7 @@ fn run(
                         "files_directory":files_path,
                         "use_file_database":false,
                         "use_chat_info_database":false,
-                        "use_message_database":false,
+                        "use_message_database":message_search,
                         "use_secret_chats":false,
                         "api_id":api_id,
                         "api_hash":api_hash,
@@ -878,6 +881,7 @@ fn run(
                 };
                 if connection != state.connection {
                     state.connection = connection;
+                    live_state.search_connection(connection == "Online");
                     notification_policy.connection(
                         connection == "Online" && state.auth == Auth::Ready,
                         notifications::unix_seconds(),
@@ -1026,6 +1030,7 @@ mod tests {
                 Network::Test,
                 startup,
                 runtime.clone(),
+                false,
                 notifications::Dispatcher::new(),
                 move |view| {
                     let _ = tx.send(view);
@@ -1179,6 +1184,7 @@ mod tests {
                     mode,
                 },
                 path.clone(),
+                std::env::var_os("SYNTRAGRAM_FIXTURE_MESSAGE_SEARCH").is_some(),
                 notifications::Dispatcher::new(),
                 move |view| {
                     let _ = tx.send(view);
@@ -1203,6 +1209,181 @@ mod tests {
         until_view(&|view| !view.live.chats_busy && view.live.chats.rows.len() >= 4);
         action(Action::Open(CHAT));
         until_view(&|view| !view.live.history_busy && view.live.messages.len() >= 4);
+
+        if std::env::var_os("SYNTRAGRAM_FIXTURE_CHAT_DETAILS").is_some() {
+            const GROUP: i64 = CHAT + 600;
+            const CHANNEL: i64 = CHAT + 601;
+            const BASIC: i64 = CHAT + 602;
+            action(Action::Open(GROUP));
+            until_view(&|v| {
+                v.live.active.as_ref().is_some_and(|c| c.id == GROUP) && !v.live.forum.active
+            });
+            assert!(worker.record_draft(GROUP, "Synthetic roster draft"));
+            action(Action::ChatDetails(GROUP, true));
+            let details = until_view(&|v| v.live.chat_details.can_browse);
+            assert_eq!(details.live.chat_details.count, Some(51));
+            assert_eq!(details.live.chat_details.role, "Member");
+            assert!(details.live.chat_details.rows.is_empty());
+            let mute_label = |v: &View, label| {
+                v.live
+                    .active
+                    .as_ref()
+                    .and_then(|c| c.notifications.as_ref())
+                    .is_some_and(|settings| settings.mute_label() == label)
+            };
+            use syntragram_core::live::NotificationChange;
+            action(Action::Notify(GROUP, NotificationChange::MuteEightHours));
+            until_view(&|v| mute_label(v, "Chat muted"));
+            action(Action::Notify(GROUP, NotificationChange::Unmute));
+            until_view(&|v| mute_label(v, "Chat unmuted"));
+            action(Action::BrowseMembers(GROUP));
+            let page = until_view(&|v| v.live.chat_details.rows.len() == 2);
+            assert_eq!(page.live.chat_details.rows[0].name, "Juniper Atlas");
+            assert_eq!(page.live.chat_details.rows[0].role, "Owner");
+            assert!(page.live.chat_details.more);
+            action(Action::MoreMembers(GROUP));
+            let page = until_view(&|v| v.live.chat_details.rows.len() == 3);
+            assert_eq!(page.live.chat_details.rows[2].name, "Coral Dune");
+            action(Action::MoreMembers(GROUP));
+            until_view(&|v| {
+                v.live
+                    .chat_details
+                    .notice
+                    .contains("No further distinct members")
+            });
+
+            worker.set_streamer(true);
+            let cleared =
+                until_view(&|v| !v.live.chat_details.open && !v.live.chat_details.available);
+            assert!(cleared.live.chat_details.rows.is_empty());
+            assert_eq!(
+                cleared
+                    .live
+                    .drafts
+                    .saved
+                    .as_ref()
+                    .unwrap()
+                    .get(&GROUP.into())
+                    .unwrap(),
+                "Synthetic roster draft"
+            );
+            worker.set_streamer(false);
+            until_view(&|v| v.live.chat_details.available);
+
+            action(Action::Open(CHANNEL));
+            until_view(&|v| v.live.active.as_ref().is_some_and(|c| c.id == CHANNEL));
+            action(Action::ChatDetails(CHANNEL, true));
+            let restricted =
+                until_view(&|v| v.live.chat_details.notice.contains("does not expose"));
+            assert!(!restricted.live.chat_details.can_browse);
+            assert!(restricted.live.chat_details.count.is_none());
+            assert!(
+                restricted
+                    .live
+                    .chat_details
+                    .posting
+                    .contains("does not permit")
+            );
+            action(Action::BrowseMembers(CHANNEL));
+
+            action(Action::Open(BASIC));
+            until_view(&|v| v.live.active.as_ref().is_some_and(|c| c.id == BASIC));
+            action(Action::ChatDetails(BASIC, true));
+            let basic = until_view(&|v| v.live.chat_details.can_browse);
+            assert_eq!(basic.live.chat_details.role, "Restricted member");
+            assert_eq!(basic.live.chat_details.count, Some(2));
+            assert!(basic.live.chat_details.posting.contains("do not allow"));
+            action(Action::BrowseMembers(BASIC));
+            until_view(&|v| v.live.chat_details.rows.len() == 2);
+            action(Action::Open(CHAT));
+            until_view(&|v| {
+                v.live.active.as_ref().is_some_and(|c| c.id == CHAT)
+                    && !v.live.chat_details.open
+                    && !v.live.history_busy
+            });
+        }
+
+        if std::env::var_os("SYNTRAGRAM_FIXTURE_MESSAGE_SEARCH").is_some() {
+            use crate::search::Mode;
+            let destination = CHAT.into();
+            assert!(worker.record_draft(CHAT, "Draft preserved during search"));
+            action(Action::SearchOpen(destination, true));
+            until_view(&|view| view.live.search.open && view.live.search.telegram);
+            action(Action::SearchQuery(
+                destination,
+                "Archive beacon".into(),
+                false,
+            ));
+            let first =
+                until_view(&|view| view.live.search.hits.first().is_some_and(|hit| hit.id == 7));
+            assert!(first.live.search.more);
+            assert_eq!(first.live.search.hits.len(), 1);
+            assert_eq!(first.live.search.mode, Mode::Telegram);
+            assert!(!first.live.messages.iter().any(|row| row.message.id == 7));
+            action(Action::SearchOlder(destination));
+            let second = until_view(&|view| view.live.search.hits.len() == 2);
+            assert!(!second.live.search.more);
+            action(Action::SearchHit(destination, 5));
+            let context =
+                until_view(&|view| view.live.search.context.iter().any(|row| row.id == 5));
+            assert_eq!(context.live.search.target, 5);
+            assert_eq!(context.live.messages, first.live.messages);
+            action(Action::SearchBack(destination));
+            until_view(&|view| view.live.search.target == 0 && view.live.search.hits.len() == 2);
+
+            action(Action::SearchQuery(
+                destination,
+                "Denied fixture".into(),
+                false,
+            ));
+            until_view(&|view| view.live.search.notice.contains("denied"));
+            action(Action::SearchQuery(destination, "synthetic".into(), true));
+            until_view(&|view| {
+                view.live.search.mode == Mode::Loaded && !view.live.search.hits.is_empty()
+            });
+
+            action(Action::SearchQuery(
+                destination,
+                "Hold fixture".into(),
+                false,
+            ));
+            until_view(&|view| view.live.search.busy && view.live.search.query == "Hold fixture");
+            worker.set_streamer(true);
+            let closed = until_view(&|view| !view.live.search.open && !view.live.search.allowed);
+            assert!(closed.live.search.hits.is_empty());
+            assert_eq!(closed.live.active.as_ref().unwrap().id, CHAT);
+            assert_eq!(
+                closed
+                    .live
+                    .drafts
+                    .saved
+                    .as_ref()
+                    .unwrap()
+                    .get(&destination)
+                    .unwrap(),
+                "Draft preserved during search"
+            );
+            worker.set_streamer(false);
+            until_view(&|view| view.live.search.allowed);
+            action(Action::SearchOpen(destination, true));
+            action(Action::SearchQuery(
+                destination,
+                "Archive beacon".into(),
+                false,
+            ));
+            until_view(&|view| view.live.search.hits.first().is_some_and(|hit| hit.id == 7));
+            trigger("search-reply");
+            let after = until_view(&|view| {
+                view.live
+                    .active
+                    .as_ref()
+                    .is_some_and(|chat| chat.title.ends_with("late reply released"))
+            });
+            assert_eq!(after.live.search.query, "Archive beacon");
+            assert_eq!(after.live.search.hits.len(), 1);
+            action(Action::SearchOpen(destination, false));
+            until_view(&|view| !view.live.search.open);
+        }
 
         if std::env::var_os("SYNTRAGRAM_FIXTURE_PUBLIC_LOOKUP").is_some() {
             use crate::public_search::Action as Public;
@@ -2067,6 +2248,7 @@ mod tests {
                     mode,
                 },
                 path.clone(),
+                false,
                 notifications::Dispatcher::new(),
                 move |view| {
                     let _ = tx.send(view);
@@ -2340,6 +2522,7 @@ mod tests {
                     mode,
                 },
                 fixture.clone(),
+                false,
                 notifications::Dispatcher::new(),
                 move |view| {
                     let _ = tx.send(view);
@@ -2795,6 +2978,7 @@ mod tests {
                     mode,
                 },
                 path.clone(),
+                false,
                 notifications::Dispatcher::new(),
                 move |view| {
                     let _ = tx.send(view);

@@ -252,7 +252,9 @@ pub struct Chat {
     pub notification_scope: Option<NotificationScope>,
     pub read_inbox: i64,
     pub can_send: bool,
+    basic_posting_permission: Option<bool>,
     pub basic_group: bool,
+    pub basic_group_id: Option<i64>,
     pub private_user: Option<i64>,
     pub private_chat: bool,
     pub can_send_files: bool,
@@ -289,7 +291,11 @@ impl Chat {
                 Instant::now(),
             ),
             can_send: false,
+            basic_posting_permission: None,
             basic_group: kind(&value["type"]) == "chatTypeBasicGroup",
+            basic_group_id: (kind(&value["type"]) == "chatTypeBasicGroup")
+                .then(|| id(&value["type"]["basic_group_id"]))
+                .filter(|group| *group > 0),
             private_user: (kind(&value["type"]) == "chatTypePrivate")
                 .then(|| id(&value["type"]["user_id"]))
                 .filter(|user| *user > 0),
@@ -320,8 +326,13 @@ impl Chat {
         Some(chat)
     }
 
+    pub fn basic_posting_permission(&self) -> Option<bool> {
+        self.basic_posting_permission
+    }
+
     pub fn update_permissions(&mut self, permissions: &Value) {
-        self.can_send = permissions["can_send_basic_messages"] == true;
+        self.basic_posting_permission = permissions["can_send_basic_messages"].as_bool();
+        self.can_send = self.basic_posting_permission == Some(true);
         self.can_send_files = permissions["can_send_documents"] == true;
         self.can_send_photos = permissions["can_send_photos"] == true;
         self.can_send_videos = permissions["can_send_videos"] == true;
@@ -756,6 +767,7 @@ pub struct Message {
     pub attachment: Option<Attachment>,
     savable: bool,
     ordinary_thread: bool,
+    restricted: bool,
     forward_content: Option<ForwardKind>,
     pub outgoing: bool,
     pub pinned: bool,
@@ -801,6 +813,7 @@ impl Message {
             attachment: None,
             savable: v["can_be_saved"].as_bool().unwrap_or(false) && !ephemeral(v),
             ordinary_thread: v["topic_id"].is_null() && v["restriction_info"].is_null(),
+            restricted: !v["restriction_info"].is_null(),
             forward_content: None,
             outgoing,
             pinned: v["is_pinned"] == true,
@@ -855,6 +868,10 @@ impl Message {
                 self.delivery,
                 Delivery::Received | Delivery::Sent | Delivery::Read
             )
+    }
+
+    pub fn can_preview_search(&self) -> bool {
+        self.can_preview_pin() && !self.restricted
     }
 
     pub fn can_copy(&self) -> bool {

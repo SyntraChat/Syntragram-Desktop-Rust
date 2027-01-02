@@ -21,6 +21,8 @@ static CACHE: Mutex<Option<PathBuf>> = Mutex::new(None);
 static SESSION_DB: Mutex<Option<PathBuf>> = Mutex::new(None);
 static HELD_DOWNLOAD: Mutex<Option<Value>> = Mutex::new(None);
 static HELD_TEXT: Mutex<Option<Value>> = Mutex::new(None);
+static HELD_SEARCH: Mutex<Option<Value>> = Mutex::new(None);
+static MESSAGE_DATABASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HELD_LOGOUT: Mutex<bool> = Mutex::new(false);
 static PROFILE: Mutex<String> = Mutex::new(String::new());
 
@@ -47,6 +49,7 @@ fn fixture_chat() -> Value {
 fn message(id: i64, text: &str, outgoing: bool) -> Value {
     let mut row = json!({"@type":"message","id":id,"chat_id":CHAT,"date":1706936400,"sender_id":{"@type":"messageSenderUser","user_id":58},
         "is_outgoing":outgoing,"content":{"@type":"messageText","text":{"@type":"formattedText","text":text,"entities":[]}}});
+    row["can_be_saved"] = json!(true);
     if std::env::var_os("SYNTRAGRAM_FIXTURE_PINS").is_some() {
         if matches!(id, 10 | 46 | 47) {
             row["can_be_saved"] = json!(true);
@@ -56,9 +59,6 @@ fn message(id: i64, text: &str, outgoing: bool) -> Value {
             row["content"]["text"] = json!({"@type":"formattedText","text":"Fixture release agenda private words",
                 "entities":[{"@type":"textEntity","offset":23,"length":13,"type":{"@type":"textEntityTypeSpoiler"}}]});
         }
-    }
-    if id == 47 && std::env::var_os("SYNTRAGRAM_FIXTURE_FORWARD").is_some() {
-        row["can_be_saved"] = json!(true);
     }
     if id == 47 && std::env::var_os("SYNTRAGRAM_FIXTURE_REACTIONS").is_some() {
         row["interaction_info"] = reaction_counts();
@@ -77,6 +77,17 @@ fn forwarding_group(offset: i64) -> Value {
         "is_direct_messages_group":false, "is_broadcast_group":false,
         "paid_message_star_count":if offset == 518 { 5 } else { 0 },
         "status":{"@type":status,"is_member":offset != 510 && offset != 514}})
+}
+
+fn details_group(group: i64) -> Value {
+    json!({"@type":"supergroup","id":group,"status":{"@type":"chatMemberStatusMember"},
+        "is_channel":group == 9701,"is_broadcast_group":false,"is_direct_messages_group":false,
+        "is_forum":false,"restriction_info":null,"member_count":if group == 9700 {51} else {0}})
+}
+
+fn details_member(user: i64, role: &str) -> Value {
+    json!({"@type":"chatMember","member_id":{"@type":"messageSenderUser","user_id":user},
+        "status":{"@type":role,"is_member":true}})
 }
 
 fn forward_fixture_content(message: i64) -> Option<Value> {
@@ -321,6 +332,8 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
         }
         "getOption" => reply = json!({"@type":"optionValueString","value":"1.8.72"}),
         "setTdlibParameters" => {
+            MESSAGE_DATABASE.store(request["use_message_database"].as_bool().unwrap(), std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(request["use_secret_chats"], false);
             let db = PathBuf::from(request["database_directory"].as_str().unwrap());
             let cache = PathBuf::from(request["files_directory"].as_str().unwrap());
             let alias = if db.file_name().and_then(|name| name.to_str()) == Some("tdlib") {
@@ -468,6 +481,41 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
                 json!({"@type":"error","code":403,"message":"Synthetic contact chat refusal"})
             };
         }
+        "getSupergroup" if matches!(request["supergroup_id"].as_i64(), Some(9700 | 9701)) => {
+            reply = details_group(request["supergroup_id"].as_i64().unwrap());
+        }
+        "getSupergroupFullInfo" => {
+            let group = request["supergroup_id"].as_i64().unwrap();
+            assert!(matches!(group, 9700 | 9701));
+            reply = json!({"@type":"supergroupFullInfo","member_count":if group == 9700 {51} else {0},
+                "can_get_members":group == 9700,"has_hidden_members":group != 9700});
+        }
+        "getSupergroupMembers" => {
+            assert_eq!(request["supergroup_id"], 9700);
+            assert_eq!(request["filter"]["@type"], "supergroupMembersFilterRecent");
+            assert_eq!(request["limit"], 25);
+            let rows = match request["offset"].as_i64().unwrap() {
+                0 => vec![details_member(71,"chatMemberStatusCreator"),
+                    details_member(72,"chatMemberStatusMember"),details_member(79,"chatMemberStatusLeft")],
+                3 => vec![details_member(72,"chatMemberStatusMember"),details_member(73,"chatMemberStatusMember")],
+                5 => Vec::new(),
+                _ => panic!("Unexpected roster offset"),
+            };
+            reply = json!({"@type":"chatMembers","total_count":999,"members":rows});
+            eprintln!("Offline fixture served a verified roster page.");
+        }
+        "getBasicGroup" => {
+            assert_eq!(request["basic_group_id"], 9702);
+            reply = json!({"@type":"basicGroup","id":9702,"member_count":2,"is_active":true,
+                "status":{"@type":"chatMemberStatusRestricted","is_member":true,
+                "permissions":{"can_send_basic_messages":false}}});
+        }
+        "getBasicGroupFullInfo" => {
+            assert_eq!(request["basic_group_id"], 9702);
+            reply = json!({"@type":"basicGroupFullInfo",
+                "members":[details_member(71,"chatMemberStatusCreator"),
+                           details_member(73,"chatMemberStatusMember")]});
+        }
         "getSupergroup" if request["supergroup_id"] == 9101 => {
             reply = json!({"@type":"supergroup","id":9101,"is_forum":true,"is_channel":false,
                 "is_broadcast_group":false,"is_direct_messages_group":false,
@@ -493,6 +541,39 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
             };
             reply = json!({"@type":"forumTopics","topics":topics,"next_offset_date":0,
                 "next_offset_message_id":0,"next_offset_forum_topic_id":0});
+        }
+        "searchChatMessages" => {
+            assert!(std::env::var_os("SYNTRAGRAM_FIXTURE_MESSAGE_SEARCH").is_some());
+            assert!(MESSAGE_DATABASE.load(std::sync::atomic::Ordering::Relaxed));
+            assert_eq!(request["chat_id"], CHAT);
+            assert_eq!(request["topic_id"], Value::Null);
+            assert_eq!(request["sender_id"], Value::Null);
+            assert_eq!(request["filter"], Value::Null);
+            assert_eq!(request["limit"], 32);
+            assert_eq!(request["offset"], 0);
+            reply = match (request["query"].as_str().unwrap(), request["from_message_id"].as_i64().unwrap()) {
+                ("Archive beacon", 0) => {
+                    let mut protected = message(8, "Archive beacon protected fixture", false);
+                    protected["can_be_saved"] = json!(false);
+                    json!({"@type":"foundChatMessages","total_count":4,"next_from_message_id":7,
+                        "messages":[protected,message(7,"Archive beacon first result",false)]})
+                }
+                ("Archive beacon", 7) => {
+                    json!({"@type":"foundChatMessages","total_count":4,"next_from_message_id":0,
+                        "messages":[message(7,"Archive beacon first result",false),
+                                    message(5,"Archive beacon older result",false)]})
+                }
+                ("Hold fixture", 0) => {
+                    let packet = json!({"@type":"foundChatMessages","@extra":request["@extra"],
+                        "total_count":1,"next_from_message_id":0,
+                        "messages":[message(4,"Hold fixture stale result",false)]});
+                    *HELD_SEARCH.lock().unwrap() = Some(packet);
+                    return;
+                }
+                ("Denied fixture", 0) => json!({"@type":"error","code":403,"message":"CHAT_FORBIDDEN"}),
+                _ => panic!("Unexpected synthetic in-chat search request"),
+            };
+            eprintln!("Offline fixture returned a message search page.");
         }
         "getForumTopicHistory" => {
             assert_eq!(request["chat_id"], CHAT + 500);
@@ -628,6 +709,27 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
                         }}));
                     }
                 }
+                if std::env::var_os("SYNTRAGRAM_FIXTURE_CHAT_DETAILS").is_some() {
+                    for (user, name) in [(71,"Juniper Atlas"),(72,"Sable Field"),(73,"Coral Dune")] {
+                        event(json!({"@type":"updateUser","user":{"@type":"user","id":user,
+                            "first_name":name,"last_name":"","type":{"@type":"userTypeRegular"}}}));
+                    }
+                    for (offset, title) in [(600,"Fixture neighborhood"),(601,"Fixture dispatch channel"),(602,"Fixture book club")] {
+                        let chat_type = if offset == 602 {
+                            json!({"@type":"chatTypeBasicGroup","basic_group_id":9702})
+                        } else {
+                            json!({"@type":"chatTypeSupergroup","supergroup_id":9700+offset-600,
+                                "is_channel":offset==601})
+                        };
+                        event(json!({"@type":"updateNewChat","chat":{
+                            "id":CHAT+offset,"title":title,"type":chat_type,
+                            "has_protected_content":false,"view_as_topics":false,
+                            "notification_settings":notifications(),
+                            "permissions":{"can_send_basic_messages":offset==600},
+                            "positions":[{"list":{"@type":"chatListMain"},"order":9210-offset+600}]
+                        }}));
+                    }
+                }
                 if std::env::var_os("SYNTRAGRAM_FIXTURE_MEDIA_FORWARD").is_some() {
                     for (offset, title) in [
                         (510, "Read-only fixture channel"),
@@ -709,9 +811,14 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
                 reply = json!({"@type":"error","code":400,"message":"fixture metadata lost"});
             } else {
                 event(
-                    json!({"@type":"updateChatNotificationSettings","chat_id":CHAT,"notification_settings":settings}),
+                    json!({"@type":"updateChatNotificationSettings","chat_id":request["chat_id"],"notification_settings":settings}),
                 );
             }
+        }
+        "getChatHistory" if request["chat_id"].as_i64().is_some_and(|chat| (600..=602).contains(&(chat - CHAT))) => {
+            let mut row = message(27, "Synthetic group conversation", false);
+            row["chat_id"] = request["chat_id"].clone();
+            reply = json!({"@type":"messages","total_count":1,"messages":[row]});
         }
         "getChatHistory" if request["chat_id"] == CHAT + 200 => {
             let mut row = message(40, "A conversation outside the loaded chat list.", false);
@@ -741,6 +848,8 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
                 (target, offset) if offset < 0 => {
                     eprintln!("Offline fixture requested surrounding history.");
                     let target_message = match target {
+                        5 => message(5, "Archive beacon older result", false),
+                        7 => message(7, "Archive beacon first result", false),
                         10 => earlier(),
                         20 => message(20, "Verify sending and paging without an account.", false),
                         30 => message(
@@ -1399,6 +1508,12 @@ pub extern "C" fn td_receive(timeout: f64) -> *const c_char {
             "qr-invalid" => synthetic_qr("synthetic&invalid"),
             "qr-new" => synthetic_qr("OFFLINE_FIXTURE_THREE_NOT_A_CREDENTIAL"),
             "qr-password" => auth("authorizationStateWaitPassword"),
+            "search-reply" => {
+                if let Some(reply) = HELD_SEARCH.lock().unwrap().take() {
+                    event(reply);
+                }
+                event(json!({"@type":"updateChatTitle","chat_id":CHAT,"title":"Offline fixture studio · late reply released"}));
+            }
             "deliver" => {
                 if let Some(delivered) = HELD_TEXT.lock().unwrap().take() {
                     event(delivered);

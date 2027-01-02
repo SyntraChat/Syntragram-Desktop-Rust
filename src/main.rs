@@ -1,5 +1,6 @@
 mod account_search;
 mod audio_send;
+mod chat_details;
 mod composer;
 mod contacts;
 mod drafts;
@@ -145,6 +146,7 @@ impl Application {
                 | live::Action::ForumTopics(_)
                 | live::Action::ForumSelect(_, _)
                 | live::Action::SearchOpen(_, true)
+                | live::Action::ChatDetails(_, true)
                 | live::Action::OpenRecovery
         );
         if changes_attachment_context {
@@ -192,6 +194,7 @@ impl Application {
             self.network,
             startup,
             ui.get_runtime_path().to_string(),
+            ui.get_message_search_cache(),
             self.notifications.clone(),
             move |view| {
                 let must_schedule = latest.lock().expect("view lock").replace(view).is_none();
@@ -214,6 +217,7 @@ impl Application {
                 self.select_scope(scope.clone());
                 ui.set_active_profile(scope.unwrap_or_else(|| "Temporary".into()).into());
                 ui.set_auth_started(true);
+                ui.set_message_search_cache(false);
                 update_auth(ui, &self.auth, &self.live_ui, tdlib::View::default());
                 true
             }
@@ -561,6 +565,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         hide_qr(&ui);
         live_ui::clear_public_lookup(&ui.global::<LiveUi>());
         live_ui::clear_invite(&ui.global::<LiveUi>());
+        live_ui::clear_find(&ui.global::<LiveUi>());
+        live_ui::clear_details(&ui.global::<LiveUi>());
         file_picker::invalidate(&ui.global::<LiveUi>());
         app.notifications.streamer(true);
         if let Some(worker) = app.worker.borrow().as_ref() {
@@ -1247,26 +1253,46 @@ fn register_live_actions(ui: &MainWindow, app: &Rc<Application>) -> slint::Timer
     live_callback!(on_move_chat, |app, ui, pane| {
         app.live_action(&ui, Action::Archive(key(pane.get_chat())));
     });
+    live_callback!(on_chat_details, |app, ui, pane, open| {
+        app.visible.borrow_mut().pending.clear();
+        app.live_action(&ui, Action::ChatDetails(key(pane.get_chat()), open));
+    });
+    live_callback!(on_browse_members, |app, ui, pane| {
+        app.live_action(&ui, Action::BrowseMembers(key(pane.get_chat())));
+    });
+    live_callback!(on_more_members, |app, ui, pane| {
+        app.live_action(&ui, Action::MoreMembers(key(pane.get_chat())));
+    });
     live_callback!(on_find_open, |app, ui, pane, open| {
         app.visible.borrow_mut().pending.clear();
-        app.live_action(&ui, Action::SearchOpen(key(pane.get_chat()), open));
+        if let Some(destination) = live_ui::composer_destination(&pane) {
+            app.live_action(&ui, Action::SearchOpen(destination, open));
+        }
     });
-    live_callback!(on_find_submit, |app, ui, pane, query| {
-        app.live_action(
-            &ui,
-            Action::SearchQuery(key(pane.get_chat()), query.to_string()),
-        );
+    live_callback!(on_find_submit, |app, ui, pane, query, loaded| {
+        if let Some(destination) = live_ui::composer_destination(&pane) {
+            app.live_action(
+                &ui,
+                Action::SearchQuery(destination, query.to_string(), loaded),
+            );
+        }
     });
     live_callback!(on_find_older, |app, ui, pane| {
-        app.live_action(&ui, Action::SearchOlder(key(pane.get_chat())));
+        if let Some(destination) = live_ui::composer_destination(&pane) {
+            app.live_action(&ui, Action::SearchOlder(destination));
+        }
     });
     live_callback!(on_find_hit, |app, ui, pane, message| {
         app.visible.borrow_mut().pending.clear();
-        app.live_action(&ui, Action::SearchHit(key(pane.get_chat()), key(message)));
+        if let Some(destination) = live_ui::composer_destination(&pane) {
+            app.live_action(&ui, Action::SearchHit(destination, key(message)));
+        }
     });
     live_callback!(on_find_back, |app, ui, pane| {
         app.visible.borrow_mut().pending.clear();
-        app.live_action(&ui, Action::SearchBack(key(pane.get_chat())));
+        if let Some(destination) = live_ui::composer_destination(&pane) {
+            app.live_action(&ui, Action::SearchBack(destination));
+        }
     });
     live_callback!(on_browse_file, |_app, ui, _pane| {
         file_picker::browse(&ui);

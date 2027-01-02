@@ -15,6 +15,8 @@ export struct SearchRow { id: string, meta: string, body: string, outgoing: bool
 
 export enum NotificationAction { mute, unmute, mute-default, hide-previews, preview-default }
 
+export struct ChatMemberRow { name: string, role: string }
+
 export global LiveUi {
     in property <[LiveChatRow]> chats;
     in property <[LiveMessageRow]> messages;
@@ -66,6 +68,18 @@ export global LiveUi {
     in property <bool> public-busy;
     in property <bool> public-throttled;
     in property <bool> public-streamer;
+    in property <bool> details-available;
+    in property <bool> details-open;
+    in property <bool> details-busy;
+    in property <string> details-summary;
+    in property <string> details-posting;
+    in property <string> details-notice;
+    in property <bool> details-can-browse;
+    in property <bool> details-more;
+    in property <[ChatMemberRow]> detail-members;
+    callback chat-details(bool);
+    callback browse-members;
+    callback more-members;
     in property <int> public-result-revision;
     in-out property <int> public-query-revision;
     in-out property <string> public-query;
@@ -203,6 +217,10 @@ export global LiveUi {
     in property <bool> finding;
     in property <bool> find-busy;
     in property <bool> find-more;
+    in property <bool> find-allowed;
+    in property <bool> find-online;
+    in property <bool> find-telegram;
+    in property <string> find-mode;
     in property <int> find-scanned;
     in property <string> find-query;
     in property <string> find-notice;
@@ -213,7 +231,7 @@ export global LiveUi {
     in-out property <string> find-draft;
 
     callback find-open(bool);
-    callback find-submit(string);
+    callback find-submit(string, bool);
     callback find-older;
     callback find-hit(string);
     callback find-back;
@@ -359,6 +377,67 @@ component LiveBubble inherits Rectangle {
     }
 }
 
+component ChatDetails inherits Rectangle {
+    background: Theme.canvas;
+
+    VerticalLayout {
+        padding: 12px; spacing: 8px;
+        HorizontalLayout {
+            height: 36px; spacing: 6px;
+            Label { text: "Chat details"; font-weight: 700; horizontal-stretch: 1; }
+            Action {
+                label: "Refresh"; enabled: !LiveUi.details-busy;
+                clicked => { LiveUi.chat-details(true); }
+            }
+            Action {
+                label: "Back to chat";
+                clicked => { LiveUi.chat-details(false); }
+            }
+        }
+        Label { text: LiveUi.details-summary; color: Theme.ink; wrap: word-wrap; }
+        Label { text: LiveUi.details-posting; color: Theme.muted; wrap: word-wrap; }
+        if !LiveUi.forum-open && LiveUi.has-notification-settings : HorizontalLayout {
+            height: 34px; spacing: 6px; alignment: start;
+            Label { text: LiveUi.mute-summary; color: Theme.muted; overflow: elide; }
+            Action {
+                label: "Mute 8 hours"; enabled: !LiveUi.controls-busy;
+                clicked => { LiveUi.notification(NotificationAction.mute); }
+            }
+            Action {
+                label: "Unmute"; enabled: !LiveUi.controls-busy;
+                clicked => { LiveUi.notification(NotificationAction.unmute); }
+            }
+        }
+        HorizontalLayout {
+            height: 34px; spacing: 6px; alignment: start;
+            if LiveUi.details-can-browse : Action {
+                label: "Browse members"; enabled: !LiveUi.details-busy;
+                clicked => { LiveUi.browse-members(); }
+            }
+            if LiveUi.details-more : Action {
+                label: "More members"; enabled: !LiveUi.details-busy;
+                clicked => { LiveUi.more-members(); }
+            }
+            if LiveUi.details-busy : Label { text: "Loading chat details…"; color: Theme.muted; }
+        }
+        if LiveUi.details-notice != "" : Label {
+            text: LiveUi.details-notice; color: Theme.muted; wrap: word-wrap;
+        }
+        ListView {
+            vertical-stretch: 1; horizontal-scrollbar-policy: always-off;
+            for member in LiveUi.detail-members : Rectangle {
+                width: parent.width; height: 44px * max(1, Theme.text-scale);
+                background: Theme.surface;
+                HorizontalLayout {
+                    alignment: start; padding: 8px; spacing: 10px;
+                    Label { text: member.name; horizontal-stretch: 1; overflow: elide; }
+                    Label { text: member.role; color: Theme.muted; }
+                }
+            }
+        }
+    }
+}
+
 component ConversationSearch inherits Rectangle {
     property <length> context-row-height: 91px * max(1, Theme.text-scale);
     background: Theme.canvas;
@@ -377,26 +456,38 @@ component ConversationSearch inherits Rectangle {
                 visible: !LiveUi.find-pin;
                 enabled: !LiveUi.find-pin;
                 value <=> LiveUi.find-draft;
-                placeholder: "Search messages in this chat";
+                placeholder: LiveUi.forum-topic != 0 ? "Search this topic" : "Search this chat";
                 horizontal-stretch: 1;
-                submitted(text) => { if !LiveUi.find-busy { LiveUi.find-submit(text); } }
+                submitted(text) => { if !LiveUi.find-busy { LiveUi.find-submit(text, false); } }
             }
-            if !LiveUi.find-pin : Action { label: "Search"; enabled: !LiveUi.find-busy; strong: true;
-                clicked => { LiveUi.find-submit(query.value); } }
-            back-to-chat := Action { label: "Back to chat"; clicked => { LiveUi.find-open(false); } }
+            if !LiveUi.find-pin : Action {
+                label: LiveUi.find-telegram ? "Search Telegram" : LiveUi.find-online ? "Scan history" : "Search loaded";
+                enabled: !LiveUi.find-busy; strong: true;
+                clicked => { LiveUi.find-submit(query.value, false); }
+            }
+            back-to-chat := Action {
+                label: LiveUi.find-busy ? "Cancel search" : "Back to chat";
+                clicked => { LiveUi.find-open(false); }
+            }
         }
         HorizontalLayout {
             height: 34px; spacing: 6px;
             if LiveUi.find-target != "" && !LiveUi.find-pin : Action { label: "Back to results"; clicked => { LiveUi.find-back(); } }
+            if !LiveUi.find-pin && LiveUi.find-target == "" && LiveUi.find-online : Action {
+                label: "Search loaded";
+                enabled: !LiveUi.find-busy;
+                clicked => { LiveUi.find-submit(query.value, true); }
+            }
             if LiveUi.find-target == "" && LiveUi.find-more : Action {
-                label: "Search older"; enabled: !LiveUi.find-busy; clicked => { LiveUi.find-older(); }
+                label: LiveUi.find-mode == "Telegram search" ? "More results" : "Search older"; enabled: !LiveUi.find-busy; clicked => { LiveUi.find-older(); }
             }
             Label {
                 horizontal-stretch: 1; overflow: elide; color: Theme.muted;
                 text: LiveUi.find-busy ? "Loading messages…" :
                     LiveUi.find-target != "" ? "Surrounding messages" :
                     LiveUi.find-query == "" ? "Search text and document previews" :
-                    "\{LiveUi.matches.length} matches · \{LiveUi.find-scanned} messages searched";
+                    "\{LiveUi.find-mode} · \{LiveUi.matches.length} visible " + (LiveUi.matches.length == 1 ? "match" : "matches")
+                        + (LiveUi.find-mode == "History scan" ? " · \{LiveUi.find-scanned} checked" : "");
             }
         }
         if LiveUi.find-notice != "" : Label {
@@ -901,7 +992,11 @@ export component LivePanel inherits Rectangle {
                         if LiveUi.can-manage-list : Action { label: LiveUi.list-key == -1 ? "Unarchive" : "Archive"; clicked => { LiveUi.move-chat(); } }
                         if LiveUi.forum-open && LiveUi.forum-topic != 0 : Action { label: "Topics"; clicked => { LiveUi.forum-topics(); } }
                         if !LiveUi.forum-open || LiveUi.forum-topic != 0 : Action { label: "Latest"; enabled: !LiveUi.finding; clicked => { root.scroll-from-bottom(0); } }
-                        if !LiveUi.forum-open : Action {
+                        if LiveUi.details-available && !LiveUi.public-streamer : Action {
+                            label: "Details"; selected: LiveUi.details-open;
+                            clicked => { LiveUi.chat-details(!LiveUi.details-open); }
+                        }
+                        if LiveUi.find-allowed && !LiveUi.public-streamer : Action {
                             label: "Find"; selected: LiveUi.finding;
                             clicked => { if LiveUi.finding { root.focus-find(); } else { LiveUi.find-open(true); } }
                         }
@@ -994,14 +1089,14 @@ export component LivePanel inherits Rectangle {
                     y: 12px; width: 100%; horizontal-alignment: center;
                 }
                 history := ListView {
-                    visible: LiveUi.chat != "" && (!LiveUi.forum-open || LiveUi.forum-topic != 0) && !LiveUi.finding && !LiveUi.image-open && !LiveUi.forward-open;
+                    visible: LiveUi.chat != "" && (!LiveUi.forum-open || LiveUi.forum-topic != 0) && !LiveUi.finding && !LiveUi.details-open && !LiveUi.image-open && !LiveUi.forward-open;
                     width: 100%; height: 100%;
                     horizontal-scrollbar-policy: always-off;
                     for message in LiveUi.messages : LiveBubble {
                         width: parent.width; message: message; compact: root.compact;
                         selected: message.id == LiveUi.selected;
                         read-probe: LiveUi.read-probe;
-                        in-view: root.shown && (!LiveUi.forum-open || LiveUi.forum-topic != 0) && !LiveUi.finding && !LiveUi.image-open && !LiveUi.forward-open && LiveUi.focused && !LiveUi.history-busy && self.height > 0px
+                        in-view: root.shown && (!LiveUi.forum-open || LiveUi.forum-topic != 0) && !LiveUi.finding && !LiveUi.details-open && !LiveUi.image-open && !LiveUi.forward-open && LiveUi.focused && !LiveUi.history-busy && self.height > 0px
                             && self.y + min(self.height, 28px) > -history.content-y
                             && self.y + 12px < history.visible-height - history.content-y;
                         choose => { LiveUi.target(message.id); }
@@ -1011,7 +1106,10 @@ export component LivePanel inherits Rectangle {
                 conversation-search := ConversationSearch {
                     visible: LiveUi.finding; width: 100%; height: 100%;
                 }
-                if LiveUi.forward-open && !LiveUi.finding : Rectangle {
+                if LiveUi.details-open && !LiveUi.public-streamer : ChatDetails {
+                    width: 100%; height: 100%;
+                }
+                if LiveUi.forward-open && !LiveUi.finding && !LiveUi.details-open : Rectangle {
                     width: 100%; height: 100%;
                     background: Theme.canvas;
                     VerticalLayout {
@@ -1052,7 +1150,7 @@ export component LivePanel inherits Rectangle {
                         }
                     }
                 }
-                if LiveUi.image-open && !LiveUi.finding : Rectangle {
+                if LiveUi.image-open && !LiveUi.finding && !LiveUi.details-open : Rectangle {
                     width: 100%; height: 100%;
                     background: Theme.canvas;
                     VerticalLayout {
@@ -1086,7 +1184,7 @@ export component LivePanel inherits Rectangle {
                         }
                     }
                 }
-                if LiveUi.send-photo-token != "" && !LiveUi.finding : Rectangle {
+                if LiveUi.send-photo-token != "" && !LiveUi.finding && !LiveUi.details-open : Rectangle {
                     width: 100%; height: 100%;
                     background: Theme.canvas;
                     VerticalLayout {
