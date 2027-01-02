@@ -94,6 +94,8 @@ Without this option, **Scan history** checks up to 480 recent messages in pages.
 
 Telegram search requires TDLib’s encrypted message database and implicitly enables its chat and file metadata databases. This session option defaults off, resets after starting, and is unavailable for temporary QR sessions. A saved profile can retain cached messages and metadata on disk. Its database is distinct from the draft journal, and the application’s search-result limit does not impose a quota on that database. Query input is kept out of Syntragram’s settings and logs. Use a regular temporary session for an ephemeral profile.
 
+Use **Unread** or **Clear** on a loaded chat row to change its unread marker while keeping your current conversation and draft. The marker updates when Telegram reports the change. These row actions leave the unread message count and read receipts alone.
+
 **Chat options** lets you mark a chat unread, clear that marker, mute the chat for eight hours, unmute it, restore its inherited mute preference, and hide or restore default notification previews. Changes are Telegram chat preferences and may apply to your other Telegram clients. The unread marker is independent of unread message counts. Syntragram continues to report viewed messages.
 
 ### Search Telegram chats

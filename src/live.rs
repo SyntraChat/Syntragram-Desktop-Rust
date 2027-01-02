@@ -92,6 +92,12 @@ pub enum Action {
         pinned: bool,
     },
     Unread(i64, bool),
+    CatalogUnread {
+        chat: i64,
+        list: List,
+        revision: u64,
+        marked: bool,
+    },
     Notify(i64, NotificationChange),
     Archive(i64),
     Viewed(i64, Vec<i64>),
@@ -196,6 +202,9 @@ pub struct View {
     pub chats: Arc<CatalogPage>,
     pub catalog_revision: u64,
     pub catalog_filtering: bool,
+    pub marker_available: bool,
+    pub marker_busy: bool,
+    pub marker_notice: &'static str,
     pub account_search: account_search::View,
     pub public_search: public_search::View,
     pub invite: invite::View,
@@ -250,6 +259,7 @@ enum Request {
     },
     ChangeList,
     ChatControl(i64),
+    UnreadMarker(u64),
     AccountQuery(u64),
     AccountChat(u64, i64),
     Public(public_search::Request),
@@ -292,6 +302,14 @@ struct UserSummary {
     regular_accessible: bool,
 }
 
+struct MarkerChange {
+    chat: i64,
+    list: List,
+    marked: bool,
+    revision: u64,
+    until: Instant,
+}
+
 #[derive(Default)]
 pub struct Live {
     shown: bool,
@@ -300,6 +318,9 @@ pub struct Live {
     catalog_offset: usize,
     catalog_query: String,
     catalog_revision: u64,
+    marker: Option<MarkerChange>,
+    marker_revision: u64,
+    marker_notice: &'static str,
     account_search: account_search::Search,
     public_search: public_search::Search,
     invite: invite::Panel,
@@ -437,6 +458,12 @@ impl Live {
         self.search_online = online;
         if !online {
             self.search.connection_lost();
+            if let Some(change) = self.marker.take()
+                && change.list == self.list
+            {
+                self.marker_notice =
+                    "Unread marker unconfirmed. Check the chat list after reconnecting.";
+            }
             self.close_group_creation();
             self.member_removal.close();
             self.chat_details.close();
@@ -684,6 +711,9 @@ impl Live {
             chats,
             catalog_revision: self.catalog_revision,
             catalog_filtering: !self.catalog_query.is_empty(),
+            marker_available: self.search_online,
+            marker_busy: self.marker.is_some(),
+            marker_notice: self.marker_notice,
             account_search: self.account_search.view(),
             public_search: self.public_search.view(),
             invite: self.invite.view(),
@@ -1052,9 +1082,50 @@ impl Live {
     }
 
     fn chat_controls_busy(&self, chat: i64) -> bool {
-        self.pending
-            .values()
-            .any(|(request, _)| matches!(request, Request::ChatControl(id) if *id == chat))
+        self.marker
+            .as_ref()
+            .is_some_and(|change| change.chat == chat)
+            || self
+                .pending
+                .values()
+                .any(|(request, _)| matches!(request, Request::ChatControl(id) if *id == chat))
+    }
+
+    fn request_unread_marker(
+        &mut self,
+        chat: i64,
+        marked: bool,
+        send: &mut impl FnMut(Value) -> u64,
+    ) {
+        if !self.search_online
+            || self.marker.is_some()
+            || self.chat_controls_busy(chat)
+            || self
+                .catalog
+                .0
+                .get(&chat)
+                .is_none_or(|row| row.marked_unread == marked)
+        {
+            return;
+        }
+        self.marker_revision = self.marker_revision.wrapping_add(1);
+        let revision = self.marker_revision;
+        if self.submit(
+            json!({"@type":"toggleChatIsMarkedAsUnread","chat_id":chat,"is_marked_as_unread":marked}),
+            Request::UnreadMarker(revision), send,
+        ) {
+            self.marker = Some(MarkerChange {
+                chat, list: self.list, marked, revision, until: Instant::now() + TIMEOUT,
+            });
+            self.marker_notice = "Updating unread marker…";
+        }
+    }
+
+    fn finish_marker(&mut self, notice: &'static str) {
+        if let Some(change) = self.marker.take() {
+            self.marker_notice = if change.list == self.list { notice } else { "" };
+            self.dirty = true;
+        }
     }
 
     fn list_ended(&self) -> bool {
@@ -1884,6 +1955,7 @@ impl Live {
                 Action::List(_)
                     | Action::LoadChats
                     | Action::ChatPage { .. }
+                    | Action::CatalogUnread { .. }
                     | Action::Open(_)
                     | Action::SearchAccount { .. }
                     | Action::CloseAccountSearch
@@ -2168,6 +2240,7 @@ impl Live {
             Action::List(list) => {
                 if list != self.list && self.known_list(list) {
                     self.list = list;
+                    self.marker_notice = "";
                     self.catalog_offset = 0;
                     self.catalog_page = None;
                     if !self.catalog.has_list(list) {
@@ -2490,14 +2563,23 @@ impl Live {
                         Request::Delete { generation, message }, send);
                 }
             }
-            Action::Unread(chat, marked)
-                if chat != 0
-                    && chat == active
-                    && self.catalog.0.contains_key(&chat)
-                    && !self.chat_controls_busy(chat) =>
+            Action::Unread(chat, marked) if chat != 0 && chat == active => {
+                self.request_unread_marker(chat, marked, send);
+            }
+            Action::CatalogUnread {
+                chat,
+                list,
+                revision,
+                marked,
+            } if chat != 0
+                && list == self.list
+                && revision == self.catalog_revision
+                && self
+                    .catalog_page
+                    .as_ref()
+                    .is_some_and(|page| page.rows.iter().any(|row| row.id == chat)) =>
             {
-                self.submit(json!({"@type":"toggleChatIsMarkedAsUnread","chat_id":chat,"is_marked_as_unread":marked}),
-                    Request::ChatControl(chat), send);
+                self.request_unread_marker(chat, marked, send);
             }
             Action::Notify(chat, change)
                 if chat != 0 && chat == active && !self.chat_controls_busy(chat) =>
@@ -2652,6 +2734,15 @@ impl Live {
     pub fn timeout(&mut self, now: Instant) {
         self.synchronize_panel_privacy();
         self.dirty |= self.public_search.tick(now) | self.invite.tick(now);
+        if self
+            .marker
+            .as_ref()
+            .is_some_and(|change| change.until <= now)
+        {
+            self.finish_marker(
+                "Unread marker unconfirmed. Check the chat list before trying again.",
+            );
+        }
         if self.write.as_ref().is_some_and(|write| now >= write.until) {
             self.finish_write(composer::Outcome::Unconfirmed);
         }
@@ -2879,6 +2970,17 @@ impl Live {
                 {
                     chat.marked_unread = marked;
                     self.catalog_page = None;
+                    if self
+                        .marker
+                        .as_ref()
+                        .is_some_and(|change| change.chat == chat.id && change.marked == marked)
+                    {
+                        self.finish_marker(if marked {
+                            "Chat marked unread."
+                        } else {
+                            "Unread marker cleared."
+                        });
+                    }
                 }
             }
             "updateChatNotificationSettings" => {
@@ -3089,6 +3191,23 @@ impl Live {
             return;
         }
         match req {
+            Request::UnreadMarker(revision) => {
+                if self
+                    .marker
+                    .as_ref()
+                    .is_some_and(|change| change.revision == revision)
+                    && kind(v) != "ok"
+                {
+                    self.finish_marker(match (kind(v), id(&v["code"])) {
+                        ("error", 429) => {
+                            "Telegram is limiting requests. Wait before changing the unread marker."
+                        }
+                        ("error", 400 | 403) => "Telegram rejected the unread marker change.",
+                        _ => "Unread marker unconfirmed. Check the chat list before trying again.",
+                    });
+                }
+                return;
+            }
             Request::MemberRemoval(request) => {
                 self.synchronize_panel_privacy();
                 if self
@@ -4878,6 +4997,7 @@ mod tests {
             sent.len() as u64
         };
         live.action(Action::Show(true), &mut submit);
+        live.search_connection(true);
         live.event(
             &json!({"@type":"updateNewChat","chat":{"id":chat,"unread_count":3,
             "positions":[{"list":{"@type":"chatListMain"},"order":"15"}]}}),
@@ -4899,5 +5019,73 @@ mod tests {
             .collect();
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0]["chat_id"], chat);
+    }
+    #[test]
+    fn catalog_marker_waits_for_authoritative_update_without_opening_chat() {
+        let mut live = Live::default();
+        let requests = std::cell::RefCell::new(Vec::new());
+        let mut send = |packet| {
+            let mut requests = requests.borrow_mut();
+            requests.push(packet);
+            requests.len() as u64
+        };
+        let open = 100;
+        let target = 200;
+        live.action(Action::Show(true), &mut send);
+        live.search_connection(true);
+        for chat in [open, target] {
+            live.event(
+                &json!({"@type":"updateNewChat","chat":{"id":chat,"unread_count":3,
+                "positions":[{"list":{"@type":"chatListMain"},"order":"15"}]}}),
+                &mut send,
+            );
+        }
+        live.action(Action::Open(open), &mut send);
+        live.forum = Some(forum::Panel::new(10));
+        live.snap();
+        let action = |list, revision, marked| Action::CatalogUnread {
+            chat: target,
+            list,
+            revision,
+            marked,
+        };
+        let count = || requests.borrow().len();
+        let before = count();
+        live.action(action(List::Archive, 0, true), &mut send);
+        live.action(action(List::Main, 1, true), &mut send);
+        assert_eq!(count(), before);
+
+        live.action(action(List::Main, 0, true), &mut send);
+        let ticket = count();
+        assert_eq!(ticket, before + 1);
+        live.event(&json!({"@type":"ok","@extra":ticket}), &mut send);
+        live.action(action(List::Main, 0, true), &mut send);
+        assert_eq!(count(), ticket);
+        assert!(live.snap().marker_busy);
+        assert!(!live.catalog.0[&target].marked_unread);
+
+        live.event(&json!({"@type":"updateChatIsMarkedAsUnread","chat_id":open,"is_marked_as_unread":true}), &mut send);
+        assert!(live.snap().marker_busy);
+        live.event(&json!({"@type":"updateChatIsMarkedAsUnread","chat_id":target,"is_marked_as_unread":true}), &mut send);
+        let view = live.snap();
+        assert!(!view.marker_busy);
+        assert_eq!(view.active.unwrap().id, open);
+        assert!(live.catalog.0[&target].marked_unread);
+        assert_eq!(live.catalog.0[&target].unread, 3);
+        assert!(!requests.borrow().iter().any(|v| kind(v) == "viewMessages"));
+
+        live.action(action(List::Main, 0, false), &mut send);
+        let ticket = count();
+        live.event(
+            &json!({"@type":"error","code":403,"@extra":ticket}),
+            &mut send,
+        );
+        assert!(live.snap().marker_notice.contains("rejected"));
+        assert!(live.catalog.0[&target].marked_unread);
+
+        live.action(action(List::Main, 0, false), &mut send);
+        live.timeout(Instant::now() + TIMEOUT);
+        assert!(live.snap().marker_notice.contains("unconfirmed"));
+        assert!(live.catalog.0[&target].marked_unread);
     }
 }

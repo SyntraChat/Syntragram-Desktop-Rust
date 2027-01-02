@@ -1139,6 +1139,26 @@ fn register_live_actions(ui: &MainWindow, app: &Rc<Application>) -> slint::Timer
             pane.set_contacts_busy(true);
         }
     });
+    live_callback!(on_catalog_unread, |app, ui, pane, chat, marked| {
+        if !pane.get_catalog_pending()
+            && let Some(list) = syntragram_core::live::List::from_key(pane.get_list_key())
+        {
+            let revision = app
+                .live_ui
+                .lock()
+                .expect("live projection lock")
+                .catalog_revision();
+            app.live_action(
+                &ui,
+                Action::CatalogUnread {
+                    chat: key(chat),
+                    list,
+                    revision,
+                    marked,
+                },
+            );
+        }
+    });
     live_callback!(on_catalog_page, |app, ui, pane, next| {
         if !pane.get_catalog_pending()
             && let Some(list) = syntragram_core::live::List::from_key(pane.get_list_key())

@@ -786,6 +786,13 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
                     json!({"@type":"updateUser","user":{"id":58,"first_name":"Mira","last_name":"Fixture"}}),
                 );
                 event(json!({"@type":"updateNewChat","chat":fixture_chat()}));
+                if std::env::var_os("SYNTRAGRAM_FIXTURE_LIST_MARKER").is_some() {
+                    event(json!({"@type":"updateNewChat","chat":{
+                        "id":CHAT+640,"title":"Fixture follow-up","unread_count":3,
+                        "type":{"@type":"chatTypePrivate","user_id":640},
+                        "positions":[{"list":{"@type":"chatListMain"},"order":"10"}]
+                    }}));
+                }
                 if std::env::var_os("SYNTRAGRAM_FIXTURE_FORUM").is_some() {
                     event(
                         json!({"@type":"updateNewChat","chat":{"id":CHAT+500,"title":"Community Workshop",
@@ -930,9 +937,16 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
             }
         }
         "toggleChatIsMarkedAsUnread" => {
-            event(
-                json!({"@type":"updateChatIsMarkedAsUnread","chat_id":CHAT,"is_marked_as_unread":request["is_marked_as_unread"]}),
-            );
+            let chat = request["chat_id"].as_i64().unwrap();
+            let marked = request["is_marked_as_unread"].as_bool().unwrap();
+            if chat != CHAT {
+                assert_eq!(chat, CHAT+640);
+                assert!(std::env::var_os("SYNTRAGRAM_FIXTURE_LIST_MARKER").is_some());
+                event(json!({"@type":"ok","@extra":request["@extra"]}));
+                eprintln!("Offline fixture received list unread marker: {marked}.");
+            }
+            event(json!({"@type":"updateChatIsMarkedAsUnread","chat_id":chat,"is_marked_as_unread":marked}));
+            if chat != CHAT { return; }
         }
         "setChatNotificationSettings" => {
             let settings = &request["notification_settings"];

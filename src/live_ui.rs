@@ -222,6 +222,9 @@ pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::V
         live.set_chats(ModelRc::default());
         live.set_catalog_input("".into());
         live.set_catalog_pending(false);
+        live.set_marker_available(false);
+        live.set_marker_busy(false);
+        live.set_marker_notice("".into());
         live.set_contacts_open(false);
         live.set_contacts_busy(false);
         live.set_contacts_token("".into());
@@ -336,6 +339,9 @@ pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::V
             writing,
         )
     };
+    live.set_marker_available(next.marker_available);
+    live.set_marker_busy(next.marker_busy);
+    live.set_marker_notice(next.marker_notice.into());
     if catalog_current {
         if !Arc::ptr_eq(&previous.chats, &next.chats) || live.get_catalog_pending() {
             set_chats(&live, &next.chats.rows);

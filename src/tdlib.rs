@@ -1210,6 +1210,47 @@ mod tests {
         action(Action::Open(CHAT));
         until_view(&|view| !view.live.history_busy && view.live.messages.len() >= 4);
 
+        if std::env::var_os("SYNTRAGRAM_FIXTURE_LIST_MARKER").is_some() {
+            let target = CHAT + 640;
+            assert!(worker.record_draft(CHAT, "Synthetic list marker draft"));
+            let mut state = until_view(&|v| {
+                v.live
+                    .chats
+                    .rows
+                    .iter()
+                    .any(|row| row.id == target && !row.marked_unread)
+            });
+            for marked in [true, false] {
+                let command = || Action::CatalogUnread {
+                    chat: target,
+                    list: state.live.list,
+                    revision: state.live.catalog_revision,
+                    marked,
+                };
+                action(command());
+                action(command());
+                let result = until_view(&|v| {
+                    !v.live.marker_busy
+                        && v.live.chats.rows.iter().any(|row| {
+                            row.id == target && row.marked_unread == marked && row.unread == 3
+                        })
+                });
+                assert_eq!(result.live.active.as_ref().unwrap().id, CHAT);
+                assert_eq!(
+                    result
+                        .live
+                        .drafts
+                        .saved
+                        .as_ref()
+                        .unwrap()
+                        .get(&CHAT.into())
+                        .unwrap(),
+                    "Synthetic list marker draft"
+                );
+                state = result;
+            }
+        }
+
         if std::env::var_os("SYNTRAGRAM_FIXTURE_MEMBER_ADD").is_some() {
             use crate::group_create::Action as Group;
             let group_action = |command| action(Action::Group(command));

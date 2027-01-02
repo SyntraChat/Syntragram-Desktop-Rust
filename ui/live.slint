@@ -308,6 +308,10 @@ export global LiveUi {
     callback refresh-pin;
     callback open-pin;
     callback change-message-pin(string, bool);
+    in property <bool> marker-available;
+    in property <bool> marker-busy;
+    in property <string> marker-notice;
+    callback catalog-unread(string, bool);
     callback mark-unread(bool);
     callback notification(NotificationAction);
     callback move-chat;
@@ -1077,12 +1081,14 @@ export component LivePanel inherits Rectangle {
                         width: parent.width;
                         height: (root.compact ? 58px : 68px) * max(1, Theme.text-scale);
                         Action {
-                            y: 2px; height: parent.height - 4px; width: parent.width; label: "";
+                            x: 0px; y: 2px; height: parent.height - 4px;
+                            width: parent.width - (LiveUi.marker-available ? 62px : 0px); label: "";
                             accessible-label: chat.title + (chat.marked-unread ? " · marked unread" : "");
                             selected: chat.id == LiveUi.chat;
                             clicked => { LiveUi.open(chat.id); }
                         }
                         HorizontalLayout {
+                            x: 0px; width: parent.width - (LiveUi.marker-available ? 62px : 0px);
                             padding: 8px; spacing: 7px;
                             Avatar { width: 28px; height: 28px; initials: chat.initials; }
                             VerticalLayout {
@@ -1095,7 +1101,18 @@ export component LivePanel inherits Rectangle {
                                 color: Theme.accent; font-size: 11px * Theme.text-scale;
                             }
                         }
+                        if LiveUi.marker-available : Action {
+                            x: parent.width - 60px; y: (parent.height - self.height) / 2;
+                            width: 58px; height: 34px;
+                            label: chat.marked-unread ? "Clear" : "Unread";
+                            accessible-label: (chat.marked-unread ? "Clear unread marker for " : "Mark unread: ") + chat.title;
+                            enabled: !LiveUi.marker-busy && !LiveUi.catalog-pending;
+                            clicked => { LiveUi.catalog-unread(chat.id, !chat.marked-unread); }
+                        }
                     }
+                }
+                if LiveUi.marker-notice != "" && !LiveUi.contacts-open && !root.showing-account-results : Label {
+                    text: LiveUi.marker-notice; color: Theme.muted; wrap: word-wrap;
                 }
                 if !LiveUi.contacts-open && !root.filtering-chats && !root.showing-account-results : Label { text: LiveUi.catalog-summary; color: Theme.muted; }
                 if !LiveUi.contacts-open && !root.filtering-chats && !root.showing-account-results && (LiveUi.catalog-previous || LiveUi.catalog-next) : HorizontalLayout {
@@ -1177,7 +1194,7 @@ export component LivePanel inherits Rectangle {
                         alignment: start; spacing: 8px;
                         Action {
                             label: LiveUi.marked-unread ? "Clear unread marker" : "Mark unread";
-                            enabled: !LiveUi.controls-busy;
+                            enabled: LiveUi.marker-available && !LiveUi.marker-busy && !LiveUi.controls-busy;
                             clicked => { LiveUi.mark-unread(!LiveUi.marked-unread); }
                         }
                     }
