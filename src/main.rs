@@ -6,6 +6,7 @@ mod contacts;
 mod drafts;
 mod file_io;
 mod file_picker;
+mod folder_create;
 mod forum;
 mod forwarding;
 mod group_create;
@@ -319,9 +320,14 @@ fn update_auth(
 ) {
     live_ui::render(ui, projection, view.live, view.auth == Auth::Ready);
     let previous = std::mem::replace(&mut *auth.lock().expect("auth lock"), view.auth);
-    if previous != view.auth {
+    let email_revision = view
+        .email_revision
+        .map_or_else(String::new, |revision| revision.to_string());
+    if previous != view.auth || ui.get_auth_email_revision().as_str() != email_revision {
         ui.set_auth_draft("".into());
     }
+    ui.set_auth_email(view.auth.is_email());
+    ui.set_auth_email_revision(email_revision.into());
     ui.set_auth_status(view.status.into());
     ui.set_restart_required(view.restart_required);
     if view.auth == Auth::Closed {
@@ -350,10 +356,12 @@ fn update_auth(
     if view.auth == Auth::Ready {
         ui.set_profile_create(false);
     }
-    ui.set_auth_secret(matches!(view.auth, Auth::Code | Auth::Password));
+    ui.set_auth_secret(view.auth.is_email() || matches!(view.auth, Auth::Code | Auth::Password));
     ui.set_auth_label(
         match view.auth {
             Auth::Phone => "Phone number with country code",
+            Auth::EmailAddress => "Email address",
+            Auth::EmailCode => "Email verification code",
             Auth::Code => "Telegram code",
             Auth::Password => "Two-step verification password",
             _ => "",
@@ -566,11 +574,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     connect!(on_toggle_capture, |app, ui| {
         hide_qr(&ui);
+        if ui.get_auth_email() {
+            ui.set_auth_draft("".into());
+        }
         live_ui::clear_public_lookup(&ui.global::<LiveUi>());
         live_ui::clear_invite(&ui.global::<LiveUi>());
         live_ui::clear_find(&ui.global::<LiveUi>());
         live_ui::clear_details(&ui.global::<LiveUi>());
         live_ui::clear_group(&ui.global::<LiveUi>());
+        live_ui::clear_folder(&ui.global::<LiveUi>());
         file_picker::invalidate(&ui.global::<LiveUi>());
         app.notifications.streamer(true);
         if let Some(worker) = app.worker.borrow().as_ref() {
@@ -782,17 +794,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             app.notifications.invalidate();
             file_picker::reset(&ui);
             hide_qr(&ui);
+            ui.set_auth_draft("".into());
+            ui.set_auth_email_revision("".into());
             worker.disconnect();
             ui.set_auth_busy(true);
             ui.set_auth_status("Disconnecting and releasing local data…".into());
         }
     });
     connect!(on_submit_auth, |app, ui, input| {
+        if ui.get_auth_busy() {
+            return false;
+        }
+        let state = *app.auth.lock().expect("auth lock");
         let sent = app.worker.borrow().as_ref().is_some_and(|worker| {
-            worker.send(tdlib::Command::Credential {
-                state: *app.auth.lock().expect("auth lock"),
-                input: input.to_string(),
-            })
+            if state.is_email() {
+                ui.get_capture_state() == 0
+                    && ui.get_auth_email_revision().parse().is_ok_and(|revision| {
+                        worker.submit_email(state, revision, input.to_string())
+                    })
+            } else {
+                worker.send(tdlib::Command::Credential {
+                    state,
+                    input: input.to_string(),
+                })
+            }
         });
         if sent {
             ui.set_auth_busy(true);
@@ -1013,6 +1038,37 @@ fn register_live_actions(ui: &MainWindow, app: &Rc<Application>) -> slint::Timer
                     token,
                     chat: key(chat),
                 },
+            );
+        }
+    });
+    live_callback!(on_folder_start, |app, ui, pane| {
+        app.visible.borrow_mut().pending.clear();
+        app.live_action(
+            &ui,
+            Action::FolderCreate(folder_create::Action::Open(key(pane.get_chat()))),
+        );
+    });
+    live_callback!(on_folder_review, |app, ui, pane, name| {
+        if let Ok(token) = pane.get_folder_create_token().parse() {
+            app.live_action(
+                &ui,
+                Action::FolderCreate(folder_create::Action::Review(token, name.to_string())),
+            );
+        }
+    });
+    live_callback!(on_folder_confirm, |app, ui, pane| {
+        if let Ok(token) = pane.get_folder_create_token().parse() {
+            app.live_action(
+                &ui,
+                Action::FolderCreate(folder_create::Action::Confirm(token)),
+            );
+        }
+    });
+    live_callback!(on_folder_close, |app, ui, pane| {
+        if let Ok(token) = pane.get_folder_create_token().parse() {
+            app.live_action(
+                &ui,
+                Action::FolderCreate(folder_create::Action::Close(token)),
             );
         }
     });
@@ -1605,11 +1661,11 @@ fn register_live_actions(ui: &MainWindow, app: &Rc<Application>) -> slint::Timer
             if let Some(worker) = app.worker.borrow().as_ref() {
                 worker.recording_focus(focused);
             }
-            if focused {
+            if focused && !pane.get_folder_create_open() {
                 pane.set_read_probe(pane.get_read_probe().wrapping_add(1));
             }
             let mut visible = app.visible.borrow_mut();
-            if !focused || visible.chat != key(pane.get_chat()) {
+            if !focused || pane.get_folder_create_open() || visible.chat != key(pane.get_chat()) {
                 visible.pending.clear();
             } else if !visible.pending.is_empty() {
                 let batch: Vec<_> = visible

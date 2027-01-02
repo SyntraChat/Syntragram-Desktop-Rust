@@ -206,6 +206,7 @@ pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::V
         clear_find(&live);
         clear_details(&live);
         clear_group(&live);
+        clear_folder(&live);
         live.set_group_available(false);
         live.set_details_can_add(false);
         live.set_details_available(false);
@@ -966,6 +967,12 @@ pub fn render(ui: &MainWindow, projection: &Mutex<Projection>, next: Arc<live::V
     {
         live.set_pin_confirm_id("".into());
     }
+    apply_folder(
+        &live,
+        next.folder_create_available,
+        &previous.folder_create,
+        &next.folder_create,
+    );
     apply_search(ui, &live, &previous.search, &next.search);
     apply_details(&live, &previous.chat_details, &next.chat_details);
     if next.chat_details.open && !live.get_public_streamer() {
@@ -1071,6 +1078,43 @@ fn render_image(
             );
         }
     }
+}
+
+pub fn clear_folder(live: &LiveUi<'_>) {
+    live.set_folder_create_available(false);
+    live.set_folder_create_open(false);
+    live.set_folder_create_token("".into());
+    live.set_folder_create_input("".into());
+    live.set_folder_create_title("".into());
+    live.set_folder_create_name("".into());
+    live.set_folder_create_notice("".into());
+    live.set_folder_create_naming(false);
+    live.set_folder_create_reviewed(false);
+    live.set_folder_create_busy(false);
+}
+
+fn apply_folder(
+    live: &LiveUi<'_>,
+    available: bool,
+    old: &crate::folder_create::View,
+    next: &crate::folder_create::View,
+) {
+    if live.get_public_streamer() {
+        clear_folder(live);
+        return;
+    }
+    live.set_folder_create_available(available);
+    if !next.open || old.token != next.token {
+        live.set_folder_create_input("".into());
+    }
+    live.set_folder_create_open(next.open);
+    live.set_folder_create_token(next.token.to_string().into());
+    live.set_folder_create_title(next.title.as_str().into());
+    live.set_folder_create_name(next.name.as_str().into());
+    live.set_folder_create_notice(next.notice.into());
+    live.set_folder_create_naming(next.naming);
+    live.set_folder_create_reviewed(next.reviewed);
+    live.set_folder_create_busy(next.busy);
 }
 
 pub fn clear_group(live: &LiveUi<'_>) {

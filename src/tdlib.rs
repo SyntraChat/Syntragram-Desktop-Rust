@@ -214,6 +214,7 @@ pub struct View {
     pub live: Arc<live::View>,
     pub qr: Option<Arc<qr_login::Frame>>,
     pub qr_available: bool,
+    pub email_revision: Option<u64>,
 }
 
 impl Default for View {
@@ -227,12 +228,22 @@ impl Default for View {
             live: Arc::default(),
             qr: None,
             qr_available: false,
+            email_revision: None,
         }
     }
 }
 
 pub enum Command {
-    Credential { state: Auth, input: String },
+    Credential {
+        state: Auth,
+        input: String,
+    },
+    EmailCredential {
+        state: Auth,
+        revision: u64,
+        privacy: u64,
+        input: String,
+    },
     RequestQr(u64),
     Logout,
     Live(live::Action),
@@ -364,6 +375,18 @@ impl Worker {
             && self.send(Command::RequestQr(stamp))
     }
 
+    pub fn submit_email(&self, state: Auth, revision: u64, input: String) -> bool {
+        let privacy = self.mailbox.audio_privacy.stamp();
+        privacy & 1 == 0
+            && !self.cancel.load(Ordering::Acquire)
+            && self.send(Command::EmailCredential {
+                state,
+                revision,
+                privacy,
+                input,
+            })
+    }
+
     pub fn recording_focus(&self, focused: bool) {
         self.mailbox.recording_focus.set(focused);
     }
@@ -482,12 +505,23 @@ fn run(
     let mut serial = 0u64;
     let mut pending = None::<(u64, Instant)>;
     let mut qr = qr_login::Session::default();
+    let mut email = EmailChallenge::default();
+    let mut last_privacy = mailbox.audio_privacy.stamp();
     let mut qr_ticket = None;
     let mut startup_deadline = Instant::now() + Duration::from_secs(8);
     let mut cooldown = None;
     let mut deadline = None;
     let result = loop {
         let now = Instant::now();
+        let privacy = mailbox.audio_privacy.stamp();
+        if last_privacy != privacy {
+            last_privacy = privacy;
+            if state.auth.is_email() {
+                email.invalidate_input();
+                state.email_revision = email.available(&state, privacy);
+                publish(state.clone());
+            }
+        }
         if let Some(status) = qr.tick(now) {
             state.qr = None;
             if state.auth == Auth::Qr {
@@ -504,11 +538,12 @@ fn run(
         }
         if cancel.load(Ordering::Acquire) && deadline.is_none() {
             qr.clear();
-            if state.auth == Auth::Qr || qr_ticket.is_some() {
+            if state.auth.is_email() || state.auth == Auth::Qr || qr_ticket.is_some() {
                 state.qr = None;
                 state.auth = Auth::Closing;
+                state.email_revision = None;
                 state.busy = true;
-                state.status = "Closing QR sign-in…";
+                state.status = "Closing Telegram sign-in…";
                 publish(state.clone());
             }
             live_state.stop_audio();
@@ -571,6 +606,9 @@ fn run(
                 } else {
                     "Request timed out. Check the connection and try again."
                 };
+                if state.auth.is_email() {
+                    state.status = "Telegram did not confirm this step. Check the connection and retry explicitly if the step is still required.";
+                }
                 publish(state.clone());
             }
             if cooldown.is_some_and(|end| now >= end) {
@@ -613,6 +651,35 @@ fn run(
                 && let Ok(command) = rx.try_recv()
             {
                 match command {
+                    Command::EmailCredential {
+                        state: expected,
+                        revision,
+                        privacy,
+                        input,
+                    } => {
+                        if expected == state.auth
+                            && state.auth.is_email()
+                            && privacy == mailbox.audio_privacy.stamp()
+                            && email.available(&state, privacy) == Some(revision)
+                        {
+                            let input = input.trim();
+                            if let Some(body) = email.request(state.auth, input) {
+                                email.invalidate_input();
+                                state.email_revision = email.available(&state, privacy);
+                                let ticket = send_request(&client, &mut serial, body);
+                                pending = Some((ticket, now + Duration::from_secs(45)));
+                                state.busy = true;
+                                state.status = "Waiting for Telegram…";
+                            } else {
+                                state.status = if state.auth == Auth::EmailAddress {
+                                    "Enter a valid email address."
+                                } else {
+                                    "Enter the complete email code sent by Telegram."
+                                };
+                            }
+                        }
+                        publish(state.clone());
+                    }
                     Command::RequestQr(stamp) => {
                         if state.auth == Auth::Phone
                             && state.qr_available
@@ -679,7 +746,9 @@ fn run(
                             Command::Credential {
                                 state: expected,
                                 input,
-                            } if expected == state.auth => state.auth.credential(&input),
+                            } if expected == state.auth && !expected.is_email() => {
+                                state.auth.credential(&input)
+                            }
                             Command::Logout
                                 if state.auth == Auth::Ready
                                     && mailbox.flush_drafts(&mut live_state, false) =>
@@ -800,6 +869,15 @@ fn run(
                     if auth == Auth::Qr && !can_enter_qr {
                         continue;
                     }
+                    if auth.is_email()
+                        && (identity_ticket.is_some()
+                            || matches!(state.auth, Auth::Ready | Auth::Closing | Auth::Closed))
+                    {
+                        continue;
+                    }
+                    if auth.is_email() || state.auth.is_email() {
+                        email.update(auth, &event["authorization_state"]);
+                    }
                     let qr_status = if auth == Auth::Qr {
                         if !state.qr_available || !qr_login::memory_available(database) {
                             qr.clear();
@@ -827,6 +905,7 @@ fn run(
                             pending = None;
                             cooldown = None;
                             state.auth = Auth::Parameters;
+                            state.email_revision = None;
                             state.busy = true;
                             state.status = "Matching saved drafts to the Telegram account…";
                             publish(state.clone());
@@ -848,6 +927,7 @@ fn run(
                         );
                     }
                     state.auth = auth;
+                    state.email_revision = email.available(&state, mailbox.audio_privacy.stamp());
                     if auth != Auth::Ready {
                         live_state.stop_audio();
                         live_state
@@ -856,7 +936,9 @@ fn run(
                     if auth == Auth::Closed {
                         break Ok(());
                     }
-                    if changed && !matches!(auth, Auth::Parameters | Auth::Starting) {
+                    if (changed || auth.is_email())
+                        && !matches!(auth, Auth::Parameters | Auth::Starting)
+                    {
                         pending = None;
                         cooldown = None;
                     }
@@ -867,7 +949,7 @@ fn run(
                     state.status = if logout_deadline.is_some() && auth == Auth::Ready {
                         "Waiting for Telegram to confirm logout…"
                     } else {
-                        qr_status.unwrap_or_else(|| instruction(auth))
+                        qr_status.unwrap_or_else(|| email.instruction(auth))
                     };
                     publish(state.clone());
                 }
@@ -881,6 +963,11 @@ fn run(
                 };
                 if connection != state.connection {
                     state.connection = connection;
+                    if state.auth.is_email() {
+                        email.invalidate_input();
+                        state.email_revision =
+                            email.available(&state, mailbox.audio_privacy.stamp());
+                    }
                     live_state.search_connection(connection == "Online");
                     notification_policy.connection(
                         connection == "Online" && state.auth == Auth::Ready,
@@ -895,8 +982,8 @@ fn run(
             }
             _ if event["@extra"].as_u64() == pending.map(|(id, _)| id) && pending.is_some() => {
                 let failed_qr = qr_ticket.is_some() && event["@extra"].as_u64() == qr_ticket;
-                if failed_qr && event["@type"] == "ok" {
-                    // The acknowledgement may precede the QR authorization state.
+                if (failed_qr || state.auth.is_email()) && event["@type"] == "ok" {
+                    // Acknowledgement does not advance the authorization state.
                     continue;
                 }
                 if failed_qr {
@@ -934,10 +1021,16 @@ fn run(
                     Some(_) if failed_qr => {
                         "Telegram rejected QR sign-in. Try again or use a phone number."
                     }
+                    Some(_) if state.auth == Auth::EmailAddress => {
+                        "Telegram could not send an email code. Check the address and try again."
+                    }
+                    Some(_) if state.auth == Auth::EmailCode => {
+                        "Telegram did not accept the email code. Check the latest code, or disconnect and restart sign-in if it expired."
+                    }
                     Some(_) => {
                         "Telegram rejected this request. Check the current step and try again."
                     }
-                    None => instruction(state.auth),
+                    None => email.instruction(state.auth),
                 };
                 publish(state.clone());
             }
@@ -976,11 +1069,70 @@ fn run(
     result
 }
 
+#[derive(Default)]
+struct EmailChallenge {
+    revision: u64,
+    code_length: Option<usize>,
+}
+
+impl EmailChallenge {
+    fn invalidate_input(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn update(&mut self, auth: Auth, state: &Value) {
+        self.invalidate_input();
+        let info = &state["code_info"];
+        self.code_length =
+            if auth == Auth::EmailCode && info["@type"] == "emailAddressAuthenticationCodeInfo" {
+                info["length"]
+                    .as_u64()
+                    .filter(|length| *length <= 64)
+                    .map(|length| length as usize)
+            } else {
+                None
+            };
+    }
+
+    fn available(&self, view: &View, privacy: u64) -> Option<u64> {
+        (privacy & 1 == 0
+            && !matches!(view.connection, "Disconnected" | "Waiting for network")
+            && (view.auth == Auth::EmailAddress
+                || (view.auth == Auth::EmailCode && self.code_length.is_some())))
+        .then_some(self.revision)
+    }
+
+    fn request(&self, auth: Auth, input: &str) -> Option<Value> {
+        if auth == Auth::EmailCode
+            && self
+                .code_length
+                .is_none_or(|length| length != 0 && input.len() != length)
+        {
+            return None;
+        }
+        auth.credential(input)
+    }
+
+    fn instruction(&self, auth: Auth) -> &'static str {
+        if auth == Auth::EmailCode && self.code_length.is_none() {
+            "Telegram did not provide a supported email code challenge. Disconnect and use an official client to finish sign-in."
+        } else {
+            instruction(auth)
+        }
+    }
+}
+
 fn instruction(auth: Auth) -> &'static str {
     match auth {
         Auth::Starting | Auth::Parameters => "Initializing the Telegram session…",
         Auth::Qr => qr_login::HIDDEN,
         Auth::Phone => "Enter the phone number for your existing account, including country code.",
+        Auth::EmailAddress => {
+            "Telegram requires email verification. Enter the address where it should send the code. If you need Apple or Google sign-in, use an official client."
+        }
+        Auth::EmailCode => {
+            "Enter the verification code Telegram sent to your email. Email reset and Apple or Google sign-in require an official client."
+        }
         Auth::Code => "Enter the authentication code Telegram sent you.",
         Auth::Password => "Enter your Telegram two-step verification password.",
         Auth::Ready => "Telegram authorized this session. Open Live to load your Telegram chats.",
@@ -1001,6 +1153,164 @@ fn send_request(client: &LibraryClient, serial: &mut u64, body: Value) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_unsupported_or_replaced_email_challenges() {
+        let mut challenge = EmailChallenge::default();
+        let view = View {
+            auth: Auth::EmailCode,
+            connection: "Online",
+            ..View::default()
+        };
+        challenge.update(
+            view.auth,
+            &json!({"code_info":{"@type":"unexpected","length":6}}),
+        );
+        assert_eq!(challenge.available(&view, 0), None);
+        assert!(challenge.request(view.auth, "000111").is_none());
+        let update = json!({"code_info":{"@type":"emailAddressAuthenticationCodeInfo","length":6}});
+        challenge.update(view.auth, &update);
+        let before = challenge.available(&view, 0).unwrap();
+        assert_eq!(challenge.available(&view, 1), None);
+        assert!(challenge.request(view.auth, "001").is_none());
+        assert!(challenge.request(view.auth, "000111").is_some());
+        challenge.update(view.auth, &update);
+        assert_ne!(challenge.available(&view, 0), Some(before));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run tests/fixtures/release-smoke.sh with SYNTRAGRAM_SMOKE_EMAIL=1"]
+    fn release_fixture_email_login() {
+        use std::io::Write;
+
+        let runtime = std::env::var("SYNTRAGRAM_SMOKE_LIBRARY").unwrap();
+        let log = std::path::PathBuf::from(std::env::var_os("SYNTRAGRAM_FIXTURE_EMAIL").unwrap());
+        let gate =
+            std::path::PathBuf::from(std::env::var_os("SYNTRAGRAM_FIXTURE_RELEASE_GATE").unwrap());
+        let trigger = |name: &str| {
+            let mut signal = tempfile::NamedTempFile::new_in(gate.parent().unwrap()).unwrap();
+            signal.write_all(name.as_bytes()).unwrap();
+            signal.persist(&gate).unwrap();
+        };
+        let (tx, rx) = mpsc::channel();
+        let start = |alias: &str| {
+            let tx = tx.clone();
+            Worker::start(
+                Network::Test,
+                profiles::Startup::Profile {
+                    alias: alias.into(),
+                    key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                    mode: profiles::Mode::Create,
+                },
+                runtime.clone(),
+                false,
+                notifications::Dispatcher::new(),
+                move |view| {
+                    let _ = tx.send(view);
+                },
+            )
+            .unwrap()
+        };
+        let until = |check: &dyn Fn(&View) -> bool| {
+            let end = Instant::now() + Duration::from_secs(8);
+            loop {
+                let view = rx
+                    .recv_timeout(end.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                assert!(!view.status.contains("OFFLINE_EMAIL_"));
+                if check(&view) {
+                    return view;
+                }
+                assert_ne!(view.auth, Auth::Closed, "early close: {}", view.status);
+            }
+        };
+        let worker = start("email-first");
+        let credential = |state, input: &str| {
+            assert!(worker.send(Command::Credential {
+                state,
+                input: input.into()
+            }));
+        };
+        until(&|view| view.auth == Auth::Phone && view.connection == "Online");
+        credential(Auth::Phone, "+1000");
+        let address =
+            until(&|view| view.auth == Auth::EmailAddress && view.email_revision.is_some())
+                .email_revision
+                .unwrap();
+        worker.set_streamer(true);
+        assert!(!worker.submit_email(
+            Auth::EmailAddress,
+            address,
+            "fixture@example.invalid".into()
+        ));
+        until(&|view| view.auth == Auth::EmailAddress && view.email_revision.is_none());
+        worker.set_streamer(false);
+        let resumed =
+            until(&|view| view.auth == Auth::EmailAddress && view.email_revision.is_some())
+                .email_revision
+                .unwrap();
+        assert_ne!(address, resumed);
+        assert!(worker.submit_email(
+            Auth::EmailAddress,
+            address,
+            "fixture@example.invalid".into()
+        ));
+        assert!(worker.submit_email(
+            Auth::EmailAddress,
+            resumed,
+            "fixture@example.invalid".into()
+        ));
+        assert!(worker.submit_email(
+            Auth::EmailAddress,
+            resumed,
+            "fixture@example.invalid".into()
+        ));
+        until(&|view| view.auth == Auth::EmailAddress && view.busy);
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "address
+"
+        );
+        trigger("email-issued");
+        let code = until(&|view| view.auth == Auth::EmailCode && view.email_revision.is_some())
+            .email_revision
+            .unwrap();
+        assert!(worker.submit_email(Auth::EmailCode, code, "001".into()));
+        until(&|view| view.status.starts_with("Enter the complete"));
+        assert!(worker.submit_email(Auth::EmailCode, code, "000000".into()));
+        let retry = until(&|view| view.status.starts_with("Telegram did not accept"))
+            .email_revision
+            .unwrap();
+        assert_ne!(code, retry);
+        assert!(worker.submit_email(Auth::EmailCode, code, "000111".into()));
+        assert!(worker.submit_email(Auth::EmailCode, retry, "000111".into()));
+        until(&|view| view.auth == Auth::Code && view.email_revision.is_none());
+        credential(Auth::Code, "00222");
+        until(&|view| view.auth == Auth::Password);
+        credential(Auth::Password, "offline fixture password");
+        until(&|view| view.auth == Auth::Ready && !view.busy);
+        trigger("email-late");
+        assert!(worker.send(Command::Live(live::Action::Show(true))));
+        until(&|view| view.auth == Auth::Ready && !view.live.chats.rows.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "address
+code
+code
+phone-code
+password
+"
+        );
+        worker.disconnect();
+        until(&|view| view.auth == Auth::Closed && view.email_revision.is_none());
+        drop(worker);
+
+        let second = start("email-second");
+        until(&|view| view.auth == Auth::Phone && view.email_revision.is_none());
+        second.disconnect();
+        until(&|view| view.auth == Auth::Closed);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1209,6 +1519,72 @@ mod tests {
         until_view(&|view| !view.live.chats_busy && view.live.chats.rows.len() >= 4);
         action(Action::Open(CHAT));
         until_view(&|view| !view.live.history_busy && view.live.messages.len() >= 4);
+
+        if std::env::var_os("SYNTRAGRAM_FIXTURE_FOLDER_CREATE").is_some() {
+            use crate::folder_create::Action as Folder;
+            use syntragram_core::live::List;
+            assert!(worker.record_draft(CHAT, "Synthetic folder draft"));
+            let folder = |command| action(Action::FolderCreate(command));
+            let review = |name: &str| {
+                folder(Folder::Open(CHAT));
+                let open = until_view(&|v| v.live.folder_create.naming);
+                folder(Folder::Review(open.live.folder_create.token, name.into()));
+                let reviewed = until_view(&|v| v.live.folder_create.reviewed);
+                assert_eq!(reviewed.live.folder_create.name, name);
+                reviewed.live.folder_create.token
+            };
+            let stale = review("Fixture box");
+            worker.set_streamer(true);
+            until_view(&|v| !v.live.folder_create.open && !v.live.folder_create_available);
+            folder(Folder::Confirm(stale));
+            worker.set_streamer(false);
+            until_view(&|v| v.live.folder_create_available);
+            for (name, expected) in [
+                ("Fixture box", "sync may still be pending"),
+                ("Denied box", "rejected folder creation"),
+            ] {
+                let token = review(name);
+                folder(Folder::Confirm(stale));
+                folder(Folder::Confirm(token));
+                folder(Folder::Confirm(token));
+                let result = until_view(&|v| v.live.folder_create.notice.contains(expected));
+                let active = result.live.active.as_ref().unwrap();
+                assert_eq!(active.id, CHAT);
+                assert!(
+                    active.position(List::Main).order != 0
+                        && active.position(List::Archive).order == 0
+                );
+                assert_eq!(result.live.list, List::Main);
+                assert_eq!(
+                    result
+                        .live
+                        .lists
+                        .iter()
+                        .map(|entry| (entry.list, entry.title.as_str()))
+                        .collect::<Vec<_>>(),
+                    [
+                        (List::Folder(9), "Studio"),
+                        (List::Main, "Inbox"),
+                        (List::Folder(7), "Reading"),
+                        (List::Folder(18), "Fixture box"),
+                        (List::Archive, "Archive")
+                    ]
+                );
+                assert_eq!(
+                    result
+                        .live
+                        .drafts
+                        .saved
+                        .as_ref()
+                        .unwrap()
+                        .get(&CHAT.into())
+                        .unwrap(),
+                    "Synthetic folder draft"
+                );
+                folder(Folder::Close(token));
+                until_view(&|v| !v.live.folder_create.open);
+            }
+        }
 
         if std::env::var_os("SYNTRAGRAM_FIXTURE_LIST_MARKER").is_some() {
             let target = CHAT + 640;

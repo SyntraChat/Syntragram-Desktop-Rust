@@ -153,3 +153,13 @@ On Linux with private tmpfs storage under `/dev/shm` and no active swap, run `SY
 ## Remove a group member
 
 Set `SYNTRAGRAM_FIXTURE_MEMBER_REMOVE=1` in a saved offline profile. In **Fixture volunteer group**, open **Details → Browse members**, use **Remove** on **Sable Field**, review, and then choose **Confirm removal**. The fixture records a single exact write and reports that Sable left. Review **Coral Dune** in the same group to simulate a denial and verify that this member is still present. Basic groups remain read-only for removal. The owner and administrator rows have no Remove action. Run with `SYNTRAGRAM_SMOKE_MEMBER_REMOVE=1` to exercise the worker path.
+
+
+## Email verification
+
+Run the isolated release fixture with `SYNTRAGRAM_SMOKE_EMAIL=1` to drive phone → email address → email code → phone code → two-step password. The synthetic TDLib sends a rejection and a late response so the test can check explicit retry, privacy invalidation, and session cleanup. It records request kinds only.
+
+
+## Private folder creation
+
+Set `SYNTRAGRAM_SMOKE_FOLDER_CREATE=1` for the isolated worker suite. It verifies the single included chat and all folder flags, existing folder order, a denial, duplicate prevention, Streamer cancellation, the original chat position and the saved draft.

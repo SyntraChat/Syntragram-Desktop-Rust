@@ -85,6 +85,8 @@ export component MainWindow inherits Window {
     in property <string> connection: "Disconnected";
     in property <string> auth-label;
     in property <bool> auth-secret;
+    in property <bool> auth-email;
+    in property <string> auth-email-revision;
     in property <bool> auth-busy;
     in property <bool> auth-started;
     in property <[string]> saved-profiles;
@@ -139,7 +141,10 @@ export component MainWindow inherits Window {
     changed page => {
         self.live-page(self.page == 3);
         if self.page != 1 { self.confirm-appearance-reset = false; }
-        if self.page != 2 { self.clear-profile-form(); }
+        if self.page != 2 {
+            self.clear-profile-form();
+            if self.auth-email { self.auth-draft = ""; }
+        }
     }
     changed auth-started => { if self.auth-started { self.clear-profile-form(); } }
     function clear-profile-form() {
@@ -606,14 +611,28 @@ export component MainWindow inherits Window {
                             }
                             if root.auth-status != "" : Label { text: root.auth-status; wrap: word-wrap; }
                         }
-                        if root.auth-label != "" : HorizontalLayout {
+                        if root.auth-email && root.capture-state != 0 : Label {
+                            text: "Email sign-in is hidden in Streamer mode.";
+                            wrap: word-wrap; color: Theme.muted;
+                        }
+                        if root.auth-label != "" && (!root.auth-email || (root.capture-state == 0 && root.auth-email-revision != "")) : HorizontalLayout {
                             spacing: 8px;
                             credential := Field {
                                 placeholder: root.auth-label; secret: root.auth-secret; enabled: !root.auth-busy;
                                 value <=> root.auth-draft;
-                                submitted(value) => { if root.submit-auth(value) { self.value = ""; } }
+                                submitted(value) => {
+                                    if root.submit-auth(value) || root.auth-email { self.value = ""; }
+                                }
                             }
-                            Action { label: "Continue"; strong: true; enabled: !root.auth-busy; clicked => { if root.submit-auth(credential.value) { credential.value = ""; } } }
+                            Action {
+                                label: root.auth-email
+                                    ? (root.auth-label == "Email address" ? "Send email code" : "Verify email code")
+                                    : "Continue";
+                                strong: true; enabled: !root.auth-busy;
+                                clicked => {
+                                    if root.submit-auth(credential.value) || root.auth-email { credential.value = ""; }
+                                }
+                            }
                         }
                         if root.qr-can-request : Action {
                             label: "Show QR code";

@@ -312,6 +312,20 @@ export global LiveUi {
     in property <bool> marker-busy;
     in property <string> marker-notice;
     callback catalog-unread(string, bool);
+    in property <bool> folder-create-available;
+    in property <bool> folder-create-open;
+    in property <bool> folder-create-naming;
+    in property <bool> folder-create-reviewed;
+    in property <bool> folder-create-busy;
+    in property <string> folder-create-token;
+    in property <string> folder-create-title;
+    in property <string> folder-create-name;
+    in property <string> folder-create-notice;
+    in-out property <string> folder-create-input;
+    callback folder-start();
+    callback folder-review(string);
+    callback folder-confirm();
+    callback folder-close();
     callback mark-unread(bool);
     callback notification(NotificationAction);
     callback move-chat;
@@ -1168,7 +1182,10 @@ export component LivePanel inherits Rectangle {
                         }
                         if !LiveUi.forum-open : Action {
                             label: "Chat options"; selected: LiveUi.chat-options-open;
-                            clicked => { LiveUi.chat-options-open = !LiveUi.chat-options-open; }
+                            clicked => {
+                                if LiveUi.folder-create-open { LiveUi.folder-close(); }
+                                else { LiveUi.chat-options-open = !LiveUi.chat-options-open; }
+                            }
                         }
                     }
                 }
@@ -1186,7 +1203,42 @@ export component LivePanel inherits Rectangle {
                     clicked => { LiveUi.open-pin(); }
                 }
             }
-            if !LiveUi.forum-open && LiveUi.chat != "" && LiveUi.chat-options-open : Rectangle {
+            if LiveUi.folder-create-open && !LiveUi.public-streamer : VerticalLayout {
+                padding: 10px; spacing: 6px;
+                Label {
+                    text: LiveUi.folder-create-name == "" ? "New private folder with " + LiveUi.folder-create-title
+                        : "Create “" + LiveUi.folder-create-name + "” with " + LiveUi.folder-create-title + "?";
+                    wrap: word-wrap; font-weight: 700;
+                }
+                if LiveUi.folder-create-naming : HorizontalLayout {
+                    spacing: 6px;
+                    Field {
+                        placeholder: "Folder name (1–12 characters)";
+                        value <=> LiveUi.folder-create-input;
+                        submitted(value) => { LiveUi.folder-review(value); }
+                    }
+                    Action { label: "Review folder"; clicked => { LiveUi.folder-review(LiveUi.folder-create-input); } }
+                }
+                if LiveUi.folder-create-reviewed : Label {
+                    text: "The new folder includes only this chat. Existing folders and Archive stay as they are.";
+                    color: Theme.muted; wrap: word-wrap;
+                }
+                if LiveUi.folder-create-notice != "" || LiveUi.folder-create-busy : Label {
+                    text: LiveUi.folder-create-busy ? "Waiting for Telegram…" : LiveUi.folder-create-notice;
+                    color: Theme.muted; wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: start; spacing: 6px;
+                    if LiveUi.folder-create-reviewed : Action {
+                        label: "Create folder"; strong: true; clicked => { LiveUi.folder-confirm(); }
+                    }
+                    Action {
+                        label: (LiveUi.folder-create-naming || LiveUi.folder-create-reviewed) ? "Cancel" : "Close";
+                        clicked => { LiveUi.folder-close(); }
+                    }
+                }
+            }
+            if !LiveUi.forum-open && LiveUi.chat != "" && LiveUi.chat-options-open && !LiveUi.folder-create-open : Rectangle {
                 height: 158px + 31px * max(0, Theme.text-scale - 1); background: Theme.panel;
                 VerticalLayout {
                     padding: 8px; spacing: 4px;
@@ -1196,6 +1248,9 @@ export component LivePanel inherits Rectangle {
                             label: LiveUi.marked-unread ? "Clear unread marker" : "Mark unread";
                             enabled: LiveUi.marker-available && !LiveUi.marker-busy && !LiveUi.controls-busy;
                             clicked => { LiveUi.mark-unread(!LiveUi.marked-unread); }
+                        }
+                        if LiveUi.folder-create-available && !LiveUi.public-streamer : Action {
+                            label: "New folder…"; clicked => { LiveUi.folder-start(); }
                         }
                     }
                     Label { text: LiveUi.mute-summary; color: Theme.muted; font-size: 11px * Theme.text-scale; overflow: elide; }
@@ -1217,6 +1272,9 @@ export component LivePanel inherits Rectangle {
                             clicked => { LiveUi.notification(NotificationAction.preview-default); } }
                     }
                 }
+            }
+            if !LiveUi.folder-create-open && LiveUi.chat-options-open && !LiveUi.public-streamer && LiveUi.folder-create-notice != "" : Label {
+                text: LiveUi.folder-create-notice; color: Theme.muted; wrap: word-wrap;
             }
             if LiveUi.chat != "" && (!LiveUi.forum-open || LiveUi.forum-topic != 0) && (LiveUi.history-more || LiveUi.history-busy) : Action {
                 height: 33px;

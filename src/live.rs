@@ -1,6 +1,7 @@
 use crate::{
-    account_search, chat_details, composer, contacts, drafts, forum, forwarding, group_create,
-    invite, member_add, member_remove, pins, public_search, reactions, search, transfer,
+    account_search, chat_details, composer, contacts, drafts, folder_create, forum, forwarding,
+    group_create, invite, member_add, member_remove, pins, public_search, reactions, search,
+    transfer,
 };
 use serde_json::{Value, json};
 use std::{
@@ -45,6 +46,7 @@ pub enum Action {
     CancelPublicMembership(i32),
     ShowContacts(bool),
     Group(group_create::Action),
+    FolderCreate(folder_create::Action),
     RemoveMember(member_remove::Action),
     FindContacts(String),
     OpenContact {
@@ -198,6 +200,8 @@ pub struct ForumView {
 pub struct View {
     pub list: List,
     pub lists: Vec<ListEntry>,
+    pub folder_create_available: bool,
+    pub folder_create: folder_create::View,
     pub chat_limit_reached: bool,
     pub chats: Arc<CatalogPage>,
     pub catalog_revision: u64,
@@ -268,6 +272,7 @@ enum Request {
     CreateGroup(u64),
     CheckAddition(member_add::Request),
     MemberRemoval(member_remove::Request),
+    FolderCreate(folder_create::Request),
     RecoveryChat(u64, i64),
     RecoveryTopic {
         generation: u64,
@@ -327,6 +332,7 @@ pub struct Live {
     contacts: contacts::Picker,
     group_create: group_create::Panel,
     member_removal: member_remove::Panel,
+    folder_create: folder_create::Panel,
     users: BTreeMap<i64, UserSummary>,
     history: History,
     forum: Option<forum::Panel>,
@@ -458,6 +464,7 @@ impl Live {
         self.search_online = online;
         if !online {
             self.search.connection_lost();
+            self.folder_create.close();
             if let Some(change) = self.marker.take()
                 && change.list == self.list
             {
@@ -475,6 +482,7 @@ impl Live {
         let stamp = self.panel_privacy.stamp();
         if stamp != self.panel_privacy_stamp {
             self.panel_privacy_stamp = stamp;
+            self.folder_create.close();
             self.member_removal.close();
             self.close_group_creation();
             self.search.set_open(false);
@@ -498,6 +506,7 @@ impl Live {
     }
 
     pub fn stop_audio(&mut self) {
+        self.folder_create.close();
         self.member_removal.close();
         self.close_group_creation();
         self.public_search.close();
@@ -707,6 +716,13 @@ impl Live {
         View {
             list: self.list,
             lists: self.lists(),
+            folder_create_available: self.folder_create.available()
+                && self.folder_chat(self.history.chat).is_some(),
+            folder_create: if self.panel_privacy.blocked() {
+                folder_create::View::default()
+            } else {
+                self.folder_create.view()
+            },
             chat_limit_reached: self.catalog.0.len() >= CHAT_LIMIT,
             chats,
             catalog_revision: self.catalog_revision,
@@ -812,6 +828,86 @@ impl Live {
                 .journal
                 .as_ref()
                 .is_some_and(|journal| journal.owner() > 0)
+    }
+
+    fn folder_chat(&self, chat: i64) -> Option<&Chat> {
+        if !self.group_creation_available()
+            || !self.search_online
+            || self.forum.is_some()
+            || chat != self.history.chat
+        {
+            return None;
+        }
+        self.catalog
+            .0
+            .get(&chat)
+            .filter(|chat| folder_create::eligible(chat))
+    }
+
+    fn folder_target_current(&self) -> bool {
+        self.folder_create
+            .target()
+            .is_some_and(|(id, title)| self.folder_chat(id).is_some_and(|chat| chat.title == title))
+    }
+
+    fn duplicate_folder_name(&self, name: &str) -> bool {
+        let name = name.trim().to_lowercase();
+        self.folders
+            .iter()
+            .any(|entry| entry.title.trim().to_lowercase() == name)
+    }
+
+    fn folder_action(
+        &mut self,
+        action: folder_create::Action,
+        send: &mut impl FnMut(Value) -> u64,
+    ) {
+        use folder_create::Action as Folder;
+        match action {
+            Folder::Open(chat)
+                if !self.group_create.is_open() && !self.member_removal.is_open() =>
+            {
+                if let Some(chat) = self.folder_chat(chat).cloned() {
+                    self.search.set_open(false);
+                    self.chat_details.close();
+                    self.folder_create.open(&chat);
+                }
+            }
+            Folder::Close(token) => self.folder_create.dismiss(token),
+            Folder::Review(token, name) if self.folder_target_current() => {
+                let duplicate = self.duplicate_folder_name(&name);
+                self.folder_create.review(token, &name, duplicate);
+            }
+            Folder::Confirm(token) if self.folder_target_current() => {
+                let duplicate = self
+                    .folder_create
+                    .reviewed_name()
+                    .is_some_and(|name| self.duplicate_folder_name(name));
+                let ids = self
+                    .folders
+                    .iter()
+                    .filter_map(|entry| match entry.list {
+                        List::Folder(id) => Some(id),
+                        _ => None,
+                    })
+                    .collect();
+                let next = self.folder_create.confirm(token, ids, duplicate);
+                self.submit_folder(next, send);
+            }
+            _ => {}
+        }
+    }
+
+    fn submit_folder(
+        &mut self,
+        next: Option<(Value, folder_create::Request)>,
+        send: &mut impl FnMut(Value) -> u64,
+    ) {
+        if let Some((body, request)) = next
+            && !self.submit(body, Request::FolderCreate(request), send)
+        {
+            self.folder_create.failed_to_submit(request);
+        }
     }
 
     fn close_group_creation(&mut self) {
@@ -1212,6 +1308,7 @@ impl Live {
             chat.retain_folders(&known);
         }
         if !self.known_list(self.list) {
+            self.folder_create.close();
             self.list = List::Main;
             self.catalog_offset = 0;
             if self.shown && !self.catalog.has_list(self.list) {
@@ -1909,6 +2006,10 @@ impl Live {
         if !self.shown && !matches!(action, Action::Send { .. }) {
             return;
         }
+        if let Action::FolderCreate(action) = action {
+            self.folder_action(action, send);
+            return;
+        }
         if let Action::RemoveMember(action) = action {
             self.remove_member(action, send);
             return;
@@ -2011,6 +2112,7 @@ impl Live {
             | Action::Invite(_)
             | Action::Group(_)
             | Action::RemoveMember(_)
+            | Action::FolderCreate(_)
             | Action::PublicMembership { .. }
             | Action::CancelPublicMembership(_) => unreachable!(),
             Action::ChatDetails(chat, false) if chat == active => {
@@ -2239,6 +2341,7 @@ impl Live {
             Action::CancelTransfer => self.transfer.cancel(send),
             Action::List(list) => {
                 if list != self.list && self.known_list(list) {
+                    self.folder_create.close();
                     self.list = list;
                     self.marker_notice = "";
                     self.catalog_offset = 0;
@@ -2662,7 +2765,10 @@ impl Live {
                 );
             }
             Action::Viewed(chat, messages)
-                if chat == active && chat != 0 && !self.chat_details.is_open() =>
+                if chat == active
+                    && chat != 0
+                    && !self.chat_details.is_open()
+                    && !self.folder_create.is_open() =>
             {
                 let ids: Vec<_> = messages
                     .into_iter()
@@ -2770,6 +2876,7 @@ impl Live {
                     Request::Contacts(request) => self.contacts.timeout(*request),
                     Request::CreateGroup(revision) => self.group_create.timeout(*revision),
                     Request::MemberRemoval(request) => self.member_removal.timeout(*request),
+                    Request::FolderCreate(request) => self.folder_create.timeout(*request),
                     Request::CheckAddition(request) => self.group_create.add_read_failed(*request, "Membership check timed out. Review the addition again."),
                     Request::ChatDetails(request) => self.chat_details.error(*request, "Telegram did not respond. Try again."),
                     Request::Invite(request) => self.invite.failed(*request, "Telegram did not respond. Review the invite again."),
@@ -3177,6 +3284,9 @@ impl Live {
         {
             self.member_removal.close();
         }
+        if self.folder_create.is_open() && !self.folder_target_current() {
+            self.folder_create.close();
+        }
         self.revalidate_forward();
         self.dirty = true;
     }
@@ -3191,6 +3301,20 @@ impl Live {
             return;
         }
         match req {
+            Request::FolderCreate(request) => {
+                self.synchronize_panel_privacy();
+                if self.folder_target_current() {
+                    let duplicate = self
+                        .folder_create
+                        .name()
+                        .is_some_and(|name| self.duplicate_folder_name(name));
+                    let next = self.folder_create.response(request, v, duplicate);
+                    self.submit_folder(next, send);
+                } else {
+                    self.folder_create.close();
+                }
+                return;
+            }
             Request::UnreadMarker(revision) => {
                 if self
                     .marker

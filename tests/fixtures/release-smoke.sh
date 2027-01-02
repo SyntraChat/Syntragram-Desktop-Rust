@@ -61,6 +61,9 @@ fi
 if [ "${SYNTRAGRAM_SMOKE_PUBLIC_DIRECTORY:-}" = 1 ]; then
     export SYNTRAGRAM_FIXTURE_PUBLIC_LOOKUP=1 SYNTRAGRAM_FIXTURE_PUBLIC_MEMBERSHIP=1 SYNTRAGRAM_FIXTURE_PUBLIC_DIRECTORY=1
 fi
+if [ "${SYNTRAGRAM_SMOKE_FOLDER_CREATE:-}" = 1 ]; then
+    export SYNTRAGRAM_FIXTURE_FOLDER_CREATE=1
+fi
 if [ "${SYNTRAGRAM_SMOKE_LIST_MARKER:-}" = 1 ]; then
     export SYNTRAGRAM_FIXTURE_LIST_MARKER=1
 fi
@@ -123,4 +126,11 @@ if [ "${SYNTRAGRAM_SMOKE_QR:-}" = 1 ]; then
     export SYNTRAGRAM_FIXTURE_QR_REQUESTS="$fixture_dir/qr-request-count"
     cargo test --locked --offline --bin syntragram tdlib::tests::release_fixture_qr_login \
         -- --ignored --exact --nocapture
+fi
+
+
+if [ "${SYNTRAGRAM_SMOKE_EMAIL:-}" = 1 ]; then
+    export SYNTRAGRAM_FIXTURE_EMAIL="$fixture_dir/email-steps"
+    export SYNTRAGRAM_FIXTURE_HOLD_EMAIL=1
+    cargo test --locked --offline --bin syntragram tdlib::tests::release_fixture_email_login         -- --ignored --exact --nocapture
 fi

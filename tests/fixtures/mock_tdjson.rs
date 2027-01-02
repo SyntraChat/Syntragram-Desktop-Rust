@@ -15,6 +15,7 @@ use std::{
 const CHAT: i64 = 6_800_123_300;
 const DOCUMENT: &[u8] = b"Syntragram offline document fixture\n";
 static REMOVED_MEMBER: Mutex<bool> = Mutex::new(false);
+static CREATED_FOLDER: Mutex<Option<Value>> = Mutex::new(None);
 static REACTIONS: Mutex<[bool; 2]> = Mutex::new([false, true]);
 static PINNED_MESSAGE: Mutex<i64> = Mutex::new(10);
 static STUDIO_PAGES: Mutex<u32> = Mutex::new(0);
@@ -238,6 +239,27 @@ fn notifications() -> Value {
         "use_default_disable_mention_notifications":true,"disable_mention_notifications":false})
 }
 
+fn email_code_challenge() {
+    event(json!({"@type":"updateAuthorizationState","authorization_state":{
+        "@type":"authorizationStateWaitEmailCode","allow_apple_id":true,"allow_google_id":true,
+        "code_info":{"@type":"emailAddressAuthenticationCodeInfo",
+            "email_address_pattern":"OFFLINE_EMAIL_PATTERN_MUST_NOT_DISPLAY","length":6}
+    }}));
+}
+
+fn email_fixture_record(stage: &str) {
+    let path = std::env::var_os("SYNTRAGRAM_FIXTURE_EMAIL").unwrap();
+    let mut log = fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+    writeln!(log, "{stage}").unwrap();
+}
+
+fn fixture_folders() -> Value {
+    json!({"@type":"updateChatFolders","main_chat_list_position":1,"chat_folders":[
+        {"@type":"chatFolderInfo","id":9,"name":{"@type":"chatFolderName","text":{"@type":"formattedText","text":"Studio","entities":[]}}},
+        {"@type":"chatFolderInfo","id":7,"name":{"@type":"chatFolderName","text":{"@type":"formattedText","text":"Reading","entities":[]}}}
+    ]})
+}
+
 fn auth(name: &str) {
     event(json!({"@type":"updateAuthorizationState","authorization_state":{"@type":name}}));
 }
@@ -405,16 +427,12 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
                     if reopened { "reopened" } else { "created" }
                 );
             }
-            event(
-                json!({"@type":"updateChatFolders","main_chat_list_position":1,"chat_folders":[
-                    {"@type":"chatFolderInfo","id":9,"name":{"@type":"chatFolderName","text":{"@type":"formattedText","text":"Studio","entities":[]}}},
-                    {"@type":"chatFolderInfo","id":7,"name":{"@type":"chatFolderName","text":{"@type":"formattedText","text":"Reading","entities":[]}}}
-                ]}),
-            );
+            event(fixture_folders());
             event(
                 json!({"@type":"updateOption","name":"my_id","value":{"@type":"optionValueInteger","value":"1001"}}),
             );
-            if std::env::var_os("SYNTRAGRAM_FIXTURE_QR_REQUESTS").is_some() {
+            if std::env::var_os("SYNTRAGRAM_FIXTURE_QR_REQUESTS").is_some()
+                || std::env::var_os("SYNTRAGRAM_FIXTURE_EMAIL").is_some() {
                 auth("authorizationStateWaitPhoneNumber");
             } else {
                 auth("authorizationStateReady");
@@ -422,6 +440,39 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
             event(
                 json!({"@type":"updateConnectionState","state":{"@type":"connectionStateReady"}}),
             );
+        }
+        "setAuthenticationPhoneNumber" if std::env::var_os("SYNTRAGRAM_FIXTURE_EMAIL").is_some() => {
+            assert_eq!(request["phone_number"], "+1000");
+            auth("authorizationStateWaitEmailAddress");
+        }
+        "setAuthenticationEmailAddress" => {
+            assert_eq!(request["email_address"], "fixture@example.invalid");
+            email_fixture_record("address");
+            event(json!({"@type":"ok","@extra":request["@extra"]}));
+            if std::env::var_os("SYNTRAGRAM_FIXTURE_HOLD_EMAIL").is_none() {
+                email_code_challenge();
+            }
+            return;
+        }
+        "checkAuthenticationEmailCode" => {
+            assert_eq!(request["code"]["@type"], "emailAddressAuthenticationCode");
+            email_fixture_record("code");
+            match request["code"]["code"].as_str() {
+                Some("000000") => reply = json!({"@type":"error","code":400,
+                    "message":"OFFLINE_EMAIL_ERROR_MUST_NOT_DISPLAY"}),
+                Some("000111") => auth("authorizationStateWaitCode"),
+                _ => panic!("Unexpected synthetic email code routing"),
+            }
+        }
+        "checkAuthenticationCode" if std::env::var_os("SYNTRAGRAM_FIXTURE_EMAIL").is_some() => {
+            assert_eq!(request["code"], "00222");
+            email_fixture_record("phone-code");
+            auth("authorizationStateWaitPassword");
+        }
+        "checkAuthenticationPassword" if std::env::var_os("SYNTRAGRAM_FIXTURE_EMAIL").is_some() => {
+            assert_eq!(request["password"], "offline fixture password");
+            email_fixture_record("password");
+            auth("authorizationStateReady");
         }
         "requestQrCodeAuthentication" => {
             assert_eq!(request["other_user_ids"], json!([]));
@@ -772,6 +823,46 @@ pub unsafe extern "C" fn td_send(_: c_int, bytes: *const c_char) {
                 reply = json!({"@type":"error","code":429,"message":"Synthetic search throttle"});
                 eprintln!("Offline fixture declined the account search.");
             }
+        }
+        "createChatFolder" => {
+            assert!(std::env::var_os("SYNTRAGRAM_FIXTURE_FOLDER_CREATE").is_some());
+            let folder = &request["folder"];
+            let title = folder["name"]["text"]["text"].as_str().unwrap();
+            assert!(matches!(title, "Fixture box" | "Denied box"));
+            assert_eq!(folder, &json!({"@type":"chatFolder",
+                "name":{"@type":"chatFolderName","text":{"@type":"formattedText","text":title,"entities":[]},"animate_custom_emoji":false},
+                "icon":null,"color_id":-1,"is_shareable":false,"pinned_chat_ids":[],
+                "included_chat_ids":[CHAT],"excluded_chat_ids":[],
+                "exclude_muted":false,"exclude_read":false,"exclude_archived":false,
+                "include_contacts":false,"include_non_contacts":false,
+                "include_bots":false,"include_groups":false,"include_channels":false}));
+            if title == "Denied box" {
+                reply = json!({"@type":"error","code":400,"message":"Synthetic folder limit"});
+                eprintln!("Offline fixture denied one reviewed folder creation.");
+            } else {
+                let mut created = CREATED_FOLDER.lock().unwrap();
+                assert!(created.is_none(), "duplicate folder creation");
+                *created = Some(folder.clone());
+                reply = json!({"@type":"chatFolderInfo","id":18,"name":folder["name"],
+                    "icon":{"@type":"chatFolderIcon","name":"Custom"},"color_id":-1,
+                    "is_shareable":false,"has_my_invite_links":false});
+                let mut update = fixture_folders();
+                update["chat_folders"].as_array_mut().unwrap().push(reply.clone());
+                event(update);
+                eprintln!("Offline fixture accepted exactly one reviewed private folder.");
+            }
+        }
+        "getChatFolder" => {
+            assert_eq!(request["chat_folder_id"], 18);
+            reply = CREATED_FOLDER.lock().unwrap().clone().unwrap();
+            reply.as_object_mut().unwrap().remove("icon");
+        }
+        "editChatFolder" | "addChatToList" if std::env::var_os("SYNTRAGRAM_FIXTURE_FOLDER_CREATE").is_some() => {
+            panic!("Creating a folder must not edit existing folders or move the chat");
+        }
+        "getChat" if request["chat_id"] == CHAT && std::env::var_os("SYNTRAGRAM_FIXTURE_FOLDER_CREATE").is_some() => {
+            reply = fixture_chat();
+            reply["has_protected_content"] = json!(false);
         }
         "getChat" if request["chat_id"] == CHAT => reply = fixture_chat(),
         "getChat" if request["chat_id"] == CHAT + 200 => {
@@ -1653,6 +1744,8 @@ pub extern "C" fn td_receive(timeout: f64) -> *const c_char {
             "qr-invalid" => synthetic_qr("synthetic&invalid"),
             "qr-new" => synthetic_qr("OFFLINE_FIXTURE_THREE_NOT_A_CREDENTIAL"),
             "qr-password" => auth("authorizationStateWaitPassword"),
+            "email-issued" => email_code_challenge(),
+            "email-late" => auth("authorizationStateWaitEmailAddress"),
             "search-reply" => {
                 if let Some(reply) = HELD_SEARCH.lock().unwrap().take() {
                     event(reply);
